@@ -16,10 +16,12 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
+      - uses: actions/checkout@v5
+      # libghostty needs Zig 0.15. The one from ziglang.org can't link against
+      # the SDK on these machines, Homebrew's can.
+      - run: |
+          brew install zig@0.15
+          echo "$(brew --prefix zig@0.15)/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
