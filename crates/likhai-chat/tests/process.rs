@@ -3,11 +3,14 @@
 use std::{
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, channel},
+    },
     time::{Duration, Instant},
 };
 
-use likhai_chat::{Answer, Chat, Event, Options};
+use likhai_chat::{Answer, Chat, Event, Options, ToolCall, Tools};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -18,6 +21,10 @@ struct Running {
 }
 
 fn start(script: &str) -> Running {
+    start_with(script, None)
+}
+
+fn start_with(script: &str, tools: Option<Arc<dyn Tools>>) -> Running {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("boss");
     std::fs::write(&program, format!("#!/bin/sh\n{script}")).unwrap();
@@ -25,6 +32,7 @@ fn start(script: &str) -> Running {
     let options = Options {
         program,
         folder: dir.path().to_path_buf(),
+        tools,
         ..Options::default()
     };
     let (sender, events) = channel();
@@ -145,4 +153,74 @@ fn a_crash_is_noticed_while_something_it_started_holds_the_output() {
         "{event:?}"
     );
     assert!(begun.elapsed() < Duration::from_secs(3));
+}
+
+/// Writes down what it's told, and takes its time.
+#[derive(Default)]
+struct Slow(Mutex<Vec<String>>);
+
+impl Slow {
+    fn note(&self, text: String) {
+        std::thread::sleep(Duration::from_millis(100));
+        self.0.lock().unwrap().push(text);
+    }
+}
+
+impl Tools for Slow {
+    fn before(&self, call: &ToolCall) {
+        self.note(format!("before {} {}", call.name, call.input["command"]));
+    }
+    fn allowed(&self, id: &str) {
+        self.note(format!("allowed {id}"));
+    }
+    fn denied(&self, id: &str) {
+        self.note(format!("denied {id}"));
+    }
+    fn after(&self, call: &ToolCall) {
+        self.note(format!("after {}", call.id));
+    }
+}
+
+#[test]
+fn a_tool_waits_until_it_was_looked_at() {
+    let hook = |callback: &str| {
+        format!(
+            r#"echo '{{"type":"control_request","request_id":"h","request":{{"subtype":"hook_callback","callback_id":"{callback}","input":{{"tool_name":"Bash","tool_input":{{"command":"ls"}},"tool_use_id":"t1"}}}}}}'"#
+        )
+    };
+    let script = format!(
+        r#"
+read init
+case "$init" in *PreToolUse*) ;; *) exit 9 ;; esac
+read message
+{}
+read go
+echo '{{"type":"control_request","request_id":"r1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"ls"}},"tool_use_id":"t1"}}}}'
+read answer
+{}
+read go
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+read rest
+"#,
+        hook("before"),
+        hook("after"),
+    );
+    for (answer, word) in [
+        (Answer::Allow, "allowed"),
+        (Answer::Deny("no".into()), "denied"),
+    ] {
+        let tools = Arc::new(Slow::default());
+        let run = start_with(&script, Some(tools.clone()));
+        run.chat.send("go", &[]);
+        let Event::Permission(asked) = run.next() else {
+            panic!("expected a permission request")
+        };
+        // The script only got this far after `before` had returned.
+        let told = || tools.0.lock().unwrap().clone();
+        assert_eq!(told(), [r#"before Bash "ls""#]);
+        run.chat.answer_permission(&asked.request, &answer);
+        assert_eq!(run.next(), Event::Text("done".into()));
+        let word = format!("{word} t1");
+        assert_eq!(told()[1..], [word, "after t1".to_owned()]);
+    }
 }

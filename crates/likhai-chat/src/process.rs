@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    fmt,
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt as _,
     path::PathBuf,
@@ -20,7 +21,7 @@ use anyhow::Context as _;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde_json::Value;
 
-use crate::protocol::{self, Answer, Event, Image, Permission};
+use crate::protocol::{self, Answer, Event, Image, Permission, ToolCall};
 
 /// How much of the end of stderr is kept to explain a crash.
 const STDERR_TAIL: usize = 4096;
@@ -29,6 +30,25 @@ const GOODBYE: Duration = Duration::from_secs(3);
 /// How long to go on reading after the process has gone. Something it started
 /// may hold its output open for ever.
 const LAST_WORDS: Duration = Duration::from_millis(300);
+
+/// Is told about every tool while it waits, from background threads. A tool
+/// only starts once [`Tools::before`] returns, so that one can look at the
+/// files as they were.
+pub trait Tools: Send + Sync {
+    fn before(&self, call: &ToolCall);
+    /// The user let a tool go on that had to ask.
+    fn allowed(&self, id: &str);
+    /// The user said no, so it never ran.
+    fn denied(&self, id: &str);
+    /// It's done, whether it worked or not.
+    fn after(&self, call: &ToolCall);
+}
+
+impl fmt::Debug for dyn Tools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tools")
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -44,6 +64,7 @@ pub struct Options {
     pub model: Option<String>,
     /// Session to carry on with.
     pub resume: Option<String>,
+    pub tools: Option<Arc<dyn Tools>>,
     pub env: Vec<(String, String)>,
     pub extra_args: Vec<String>,
 }
@@ -107,12 +128,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What goes to the process, in this order.
+enum Outgoing {
+    Message(Value),
+    /// The answer to a permission, once [`Tools`] knows.
+    Allow(String, Value),
+    Deny(String, Value),
+}
+
 /// A running chat. Dropping it ends the process without blocking.
 pub struct Chat {
-    writer: mpsc::Sender<Value>,
+    writer: mpsc::Sender<Outgoing>,
     waiting: Waiting,
     child: Arc<Mutex<Child>>,
     interrupts: AtomicU64,
+    /// The events thread's own way to answer, taken away at the end.
+    answers: Arc<Mutex<Option<mpsc::Sender<Outgoing>>>>,
 }
 
 impl Chat {
@@ -146,11 +177,28 @@ impl Chat {
         let waiting: Waiting = Arc::default();
 
         // Writes happen on their own thread: a full pipe must never hold up the window.
-        let (writer, outgoing) = mpsc::channel::<Value>();
+        let (writer, outgoing) = mpsc::channel::<Outgoing>();
+        let tools = options.tools.clone();
         thread::Builder::new()
             .name("chat-write".into())
             .spawn(move || {
                 for message in outgoing {
+                    let message = match (message, &tools) {
+                        (Outgoing::Allow(id, answer), Some(tools)) => {
+                            tools.allowed(&id);
+                            answer
+                        }
+                        (Outgoing::Deny(id, answer), Some(tools)) => {
+                            tools.denied(&id);
+                            answer
+                        }
+                        (
+                            Outgoing::Message(message)
+                            | Outgoing::Allow(_, message)
+                            | Outgoing::Deny(_, message),
+                            _,
+                        ) => message,
+                    };
                     let mut line = message.to_string();
                     line.push('\n');
                     if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
@@ -199,6 +247,11 @@ impl Chat {
             })?;
         let event_waiting = waiting.clone();
         let event_child = child.clone();
+        let tools = options.tools.clone();
+        let hooks = tools.is_some();
+        // Not a full sender, which would keep the process's input open.
+        let answers = Arc::new(Mutex::new(Some(writer.clone())));
+        let event_answers = answers.clone();
         thread::Builder::new()
             .name("chat-events".into())
             .spawn(move || {
@@ -211,7 +264,21 @@ impl Chat {
                     };
                     match next {
                         Some(Heard::Line(line)) => {
-                            for event in protocol::parse(&String::from_utf8_lossy(&line)) {
+                            let line = String::from_utf8_lossy(&line);
+                            if let (Some(tools), Some(hook)) = (&tools, protocol::parse_hook(&line))
+                            {
+                                if hook.ended {
+                                    tools.after(&hook.call);
+                                } else {
+                                    tools.before(&hook.call);
+                                }
+                                let answer = protocol::hook_response(&hook);
+                                if let Some(writer) = &*lock(&event_answers) {
+                                    let _ = writer.send(Outgoing::Message(answer));
+                                }
+                                continue;
+                            }
+                            for event in protocol::parse(&line) {
                                 remember(&event_waiting, &event);
                                 on_event(event);
                             }
@@ -233,14 +300,15 @@ impl Chat {
             waiting,
             child,
             interrupts: AtomicU64::new(0),
+            answers,
         };
-        chat.write(protocol::initialize());
+        chat.write(protocol::initialize(hooks));
         Ok(chat)
     }
 
     fn write(&self, message: Value) {
         // Fails only when the process is gone, and Stopped has said so already.
-        let _ = self.writer.send(message);
+        let _ = self.writer.send(Outgoing::Message(message));
     }
 
     pub fn send(&self, text: &str, images: &[Image]) {
@@ -253,7 +321,12 @@ impl Chat {
         let Some(Pending::Permission(permission)) = waiting.get(request) else {
             return false;
         };
-        self.write(protocol::permission_response(permission, answer));
+        let id = permission.tool_use.clone();
+        let response = protocol::permission_response(permission, answer);
+        let _ = self.writer.send(match answer {
+            Answer::Deny(_) => Outgoing::Deny(id, response),
+            Answer::Allow | Answer::AllowAlways => Outgoing::Allow(id, response),
+        });
         waiting.remove(request);
         true
     }
@@ -288,6 +361,7 @@ impl Drop for Chat {
         // Closing its input makes the boss save the session and leave.
         let (closed, _) = mpsc::channel();
         self.writer = closed;
+        lock(&self.answers).take();
         let child = self.child.clone();
         let goodbye = move || {
             let deadline = Instant::now() + GOODBYE;

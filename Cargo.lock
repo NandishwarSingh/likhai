@@ -4254,6 +4254,7 @@ name = "likhai-review"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "likhai-files",
  "similar",
  "tempfile",
 ]

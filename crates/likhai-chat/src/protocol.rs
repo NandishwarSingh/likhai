@@ -2,6 +2,9 @@
 
 use serde_json::{Value, json};
 
+/// In seconds. The tool goes on without us after it.
+const HOOK_TIMEOUT: u32 = 600;
+
 /// Longest piece of a tool's output kept for the chat. The full text stays in
 /// the session's own log.
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
@@ -64,6 +67,8 @@ pub struct Permission {
     pub tool: String,
     pub description: String,
     pub input: Value,
+    /// The [`Event::ToolUse`] it's about.
+    pub tool_use: String,
     /// What "always allow" would add, as the boss suggested it.
     pub suggestions: Vec<Value>,
 }
@@ -248,6 +253,7 @@ fn control(value: &Value) -> Option<Event> {
         tool,
         description: string(request, "description"),
         input,
+        tool_use: string(request, "tool_use_id"),
         suggestions: request
             .get("permission_suggestions")
             .and_then(Value::as_array)
@@ -390,9 +396,65 @@ pub fn question_dismissed(request: &str) -> Value {
     )
 }
 
-pub fn initialize() -> Value {
+/// With `hooks`, every tool waits for a [`hook_response`] before it starts and
+/// after it ends.
+pub fn initialize(hooks: bool) -> Value {
+    let hook = |name: &str| json!([{"hookCallbackIds": [name], "timeout": HOOK_TIMEOUT}]);
+    let hooks = hooks.then(|| {
+        json!({
+            "PreToolUse": hook("before"),
+            "PostToolUse": hook("after"),
+            "PostToolUseFailure": hook("after"),
+        })
+    });
     json!({"type": "control_request", "request_id": "likhai-init",
-           "request": {"subtype": "initialize", "hooks": null}})
+           "request": {"subtype": "initialize", "hooks": hooks}})
+}
+
+/// A tool that waits for us before it starts, or that has ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hook {
+    pub request: String,
+    /// It ended, and otherwise it's about to start.
+    pub ended: bool,
+    pub call: ToolCall,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+pub fn parse_hook(line: &str) -> Option<Hook> {
+    // Every line comes through here, and most are text that streams in.
+    if !line.contains("hook_callback") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("type").and_then(Value::as_str)? != "control_request" {
+        return None;
+    }
+    let request = value.get("request")?;
+    if request.get("subtype").and_then(Value::as_str)? != "hook_callback" {
+        return None;
+    }
+    let input = request.get("input")?;
+    Some(Hook {
+        request: string(&value, "request_id"),
+        ended: request.get("callback_id").and_then(Value::as_str) == Some("after"),
+        call: ToolCall {
+            id: string(input, "tool_use_id"),
+            name: string(input, "tool_name"),
+            input: input.get("tool_input").cloned().unwrap_or(Value::Null),
+        },
+    })
+}
+
+/// Lets the tool go on. Whether it may run at all is decided elsewhere.
+pub fn hook_response(hook: &Hook) -> Value {
+    control_response(&hook.request, json!({}))
 }
 
 pub fn interrupt(number: u64) -> Value {
@@ -403,6 +465,31 @@ pub fn interrupt(number: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hooks_say_which_tool_waits() {
+        let line = |callback: &str| {
+            format!(
+                r#"{{"type":"control_request","request_id":"h1","request":{{"subtype":"hook_callback","callback_id":"{callback}","input":{{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{{"file_path":"/x/a"}},"tool_use_id":"t1"}},"tool_use_id":"t1"}}}}"#
+            )
+        };
+        let hook = parse_hook(&line("before")).unwrap();
+        assert!(!hook.ended);
+        assert_eq!(
+            (hook.call.id.as_str(), hook.call.name.as_str()),
+            ("t1", "Edit")
+        );
+        assert_eq!(hook.call.input["file_path"], "/x/a");
+        assert!(parse_hook(&line("after")).unwrap().ended);
+        assert_eq!(hook_response(&hook)["response"]["request_id"], "h1");
+        // It's no permission, and text about hooks isn't one.
+        assert_eq!(parse(&line("before")), vec![]);
+        assert_eq!(
+            parse_hook(r#"{"type":"assistant","x":"hook_callback"}"#),
+            None
+        );
+        assert!(initialize(false)["request"]["hooks"].is_null());
+    }
 
     #[test]
     fn unknown_and_broken_lines_are_ignored() {

@@ -10,5 +10,5 @@ mod process;
 pub mod protocol;
 
 pub use history::{HistoryEntry, Session, list_sessions, load_session, sessions_folder};
-pub use process::{Chat, Options};
-pub use protocol::{Answer, Event, Image, Permission, Question, QuestionChoice, Usage};
+pub use process::{Chat, Options, Tools};
+pub use protocol::{Answer, Event, Image, Permission, Question, QuestionChoice, ToolCall, Usage};

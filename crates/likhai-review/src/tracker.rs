@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::hunks::{self, Hunk};
+use crate::shadow::Old;
 
 /// Files bigger than this are kept whole, without pieces.
 const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
@@ -119,9 +120,19 @@ impl Tracker {
     /// there is stored as missing.
     pub fn before(&mut self, message: u64, path: &Path) -> Result<()> {
         let full = self.full_path(path)?;
-        let stored = Stored {
+        let old = Old {
             content: read_content(&full)?,
             perms: perms_of(&full),
+        };
+        self.before_with(message, &full, old)
+    }
+
+    /// The same for a file that has changed already, with what it was.
+    pub fn before_with(&mut self, message: u64, path: &Path, old: Old) -> Result<()> {
+        let full = self.full_path(path)?;
+        let stored = Stored {
+            content: old.content,
+            perms: old.perms,
         };
         if !self.order.contains(&message) {
             self.order.push(message);
@@ -275,10 +286,11 @@ impl Tracker {
         Ok(undone)
     }
 
-    /// Takes back the last undo, and after that the one before it.
-    pub fn redo(&mut self) -> Result<()> {
+    /// Takes back the last undo, and after that the one before it. Gives the
+    /// files it wrote.
+    pub fn redo(&mut self) -> Result<Vec<PathBuf>> {
         if self.position == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let step = self.history[self.position - 1].clone();
         for entry in &step.entries {
@@ -293,7 +305,7 @@ impl Tracker {
             apply(&entry.path, &entry.before, true)?;
         }
         self.position -= 1;
-        Ok(())
+        Ok(step.entries.into_iter().map(|entry| entry.path).collect())
     }
 
     /// Applies an undo, and forgets the undos a redo has already taken back.

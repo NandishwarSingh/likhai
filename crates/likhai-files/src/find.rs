@@ -212,7 +212,7 @@ impl Index {
 }
 
 /// True for a file and for a link to one.
-fn is_file(path: &Path, kind: FileType) -> bool {
+pub(crate) fn is_file(path: &Path, kind: FileType) -> bool {
     let is_link_to_file = || fs::metadata(path).is_ok_and(|target| target.is_file());
     kind.is_file() || kind.is_symlink() && is_link_to_file()
 }
