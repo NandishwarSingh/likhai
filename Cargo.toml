@@ -42,6 +42,7 @@ libghostty-vt = "=0.2.2"
 
 likhai-agentnet = { path = "crates/likhai-agentnet" }
 likhai-chat = { path = "crates/likhai-chat" }
+likhai-cli = { path = "crates/likhai-cli" }
 likhai-commands = { path = "crates/likhai-commands" }
 likhai-files = { path = "crates/likhai-files" }
 likhai-lsp = { path = "crates/likhai-lsp" }

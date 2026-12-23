@@ -4196,6 +4196,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "likhai-cli"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "likhai-commands"
 version = "0.1.0"
 dependencies = [

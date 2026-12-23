@@ -1,0 +1,19 @@
+[package]
+name = "likhai-cli"
+description = "Hands what is typed after `likhai` in a terminal to the running app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
