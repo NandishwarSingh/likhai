@@ -82,7 +82,7 @@ Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
 
 | Step | What | Done when | Status | Area | Owner |
 |---|---|---|---|---|---|
-| B3 | Layout with chats, agents and files on the left, chat in the middle, code beside it, terminals at the bottom | Every pane can be reached, resized and folded from the keyboard, and the sizes survive a restart | todo | ui | |
+| B3 | Window layout: chats, agents and files on the left, chat in the middle, code beside it, terminals at the bottom | Every pane can be reached, resized and folded from the keyboard, and the sizes survive a restart | todo | ui | |
 | B4 | Dark and light themes, fonts and the one accent colour | Both themes pass 4.5:1 contrast for text, and the look is approved from screenshots | todo | ui | owner |
 | B5 | File tree | Opens, creates, renames and moves files to the Trash, hides what .gitignore hides, and shows changes made outside likhai within a second | todo | files | |
 | B6 | Tabs that come back | Open files, cursor places and chats return after a restart | todo | files | |
