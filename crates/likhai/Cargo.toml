@@ -17,7 +17,12 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+base64.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
+likhai-agentnet.workspace = true
+likhai-chat.workspace = true
+likhai-cli.workspace = true
 likhai-files.workspace = true
 likhai-term.workspace = true
 regex.workspace = true
@@ -28,4 +33,5 @@ tree-sitter.workspace = true
 [dev-dependencies]
 futures.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
+rusqlite.workspace = true
 tempfile.workspace = true

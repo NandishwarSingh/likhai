@@ -2,6 +2,7 @@
 //! code beside it and terminals at the bottom.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,27 +19,52 @@ use likhai_files::find::Index;
 use likhai_files::tree::Tree;
 use likhai_files::watch::{self, Watcher};
 
+use crate::agent_view::{AgentView, AgentViewEvent};
+use crate::agentnet::{AgentNet, News, news};
+use crate::agents::{Agents, AgentsEvent, Shown as Side, tell_failure};
+use crate::boss::Programs;
+use crate::chat::{Chat, Setting};
+use crate::chats::{Chats, ChatsEvent, heading};
 use crate::code_pane::{CodeEvent, CodePane, Place};
 use crate::files::{self, Files, FilesEvent};
 use crate::keymap::{
-    self, CloseTab, FindNext, FindPrevious, GoToLine, New, NextTab, OpenByName, PreviousTab, Save,
-    SaveAs, SearchProject, ShowKeys, ShowPosition, SwitchPane, ToggleFiles, ToggleTerminal,
+    self, Back, CloseTab, FindNext, FindPrevious, GoToLine, Narrower, New, NextTab, OpenByName,
+    PreviousTab, Save, SaveAs, SearchProject, SendToChat, Shorter, ShowKeys, ShowPosition,
+    SwitchPane, Taller, ToggleAgents, ToggleChat, ToggleFiles, ToggleTerminal, Wider,
 };
+use crate::message::{Attached, Code};
 use crate::picker::{Mode, Picker, PickerEvent};
 use crate::state::{self, Project};
+use crate::task_view::{TaskView, TaskViewEvent};
+use crate::tasks_view::{ShowTask, TasksView};
 use crate::terminals::{Terminals, TerminalsEvent};
 use crate::theme;
 
 const SAVE_STATE_AFTER: Duration = Duration::from_millis(500);
 const NOTE_STAYS: Duration = Duration::from_secs(5);
+/// News about tasks no chat has claimed. A task can be done before the chat
+/// that queued it has heard its number.
+const MAX_UNCLAIMED: usize = 50;
+/// How far a key moves a divider.
+const RESIZE_STEP: f32 = 40.;
 
 /// Where the keyboard is, for the hints at the bottom.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum At {
+    Chat,
     Code,
     Terminal,
     Files,
+    Agents,
     Elsewhere,
+}
+
+/// What has the place of the chat for now.
+enum Middle {
+    Chat,
+    Agent(Entity<AgentView>),
+    Tasks(Entity<TasksView>),
+    Task(Entity<TaskView>),
 }
 
 pub struct Workspace {
@@ -46,6 +72,19 @@ pub struct Workspace {
     /// Where what comes back next time is kept.
     state: PathBuf,
     name: SharedString,
+    net: Entity<AgentNet>,
+    unclaimed: Vec<(i64, String)>,
+    chats: Entity<Chats>,
+    agents: Entity<Agents>,
+    middle: Middle,
+    middle_events: Option<Subscription>,
+    /// What was typed to an agent or about a task, and not sent.
+    drafts: Vec<(Side, String)>,
+    middle_handle: FocusHandle,
+    /// Where the keyboard goes back to when the picker closes.
+    before_picker: Option<FocusHandle>,
+    /// The task that was looked at last.
+    last_task: Option<i64>,
     files: Entity<Files>,
     code: Entity<CodePane>,
     terminals: Entity<Terminals>,
@@ -72,6 +111,7 @@ pub struct Workspace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shown {
     side: bool,
+    chat: bool,
     code: bool,
     terminals: bool,
 }
@@ -82,6 +122,7 @@ struct Shown {
 struct Panes {
     shown: Shown,
     columns: Entity<ResizableState>,
+    side: Entity<ResizableState>,
     middle: Entity<ResizableState>,
     rows: Entity<ResizableState>,
 }
@@ -91,6 +132,7 @@ impl Panes {
         Self {
             shown,
             columns: cx.new(|_| ResizableState::default()),
+            side: cx.new(|_| ResizableState::default()),
             middle: cx.new(|_| ResizableState::default()),
             rows: cx.new(|_| ResizableState::default()),
         }
@@ -107,12 +149,23 @@ impl Workspace {
     pub fn new(
         root: &Path,
         state: &Path,
+        programs: Programs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
         let tree = Tree::open(root)?;
         let root = tree.root().to_owned();
         let project = Project::load(state, &root);
+        let last_event = project.last_event;
+        let net = cx.new(|cx| AgentNet::new(&programs, last_event, cx));
+        let agents = cx.new(|cx| Agents::new(net.clone(), cx));
+        let setting = Rc::new(Setting {
+            root: root.clone(),
+            state: state.to_owned(),
+            programs,
+        });
+        let (saved, active) = (&project.chats, project.active_chat);
+        let chats = cx.new(|cx| Chats::new(setting, saved, active, window, cx));
         let files = cx.new(|cx| Files::new(tree, project.open_folders.clone(), cx));
         let code = cx.new(|cx| CodePane::new(root.clone(), cx));
         let terminals = cx.new(|cx| Terminals::new(root.clone(), cx));
@@ -135,18 +188,32 @@ impl Workspace {
         .detach();
 
         let subscriptions = vec![
+            cx.subscribe_in(&net, window, Self::on_news),
+            cx.subscribe_in(&chats, window, Self::on_chats),
+            cx.subscribe_in(&agents, window, Self::on_agents),
             cx.subscribe_in(&files, window, Self::on_files),
             cx.subscribe_in(&code, window, Self::on_code),
             cx.subscribe_in(&terminals, window, Self::on_terminals),
             cx.observe(&code, |_, _, cx| cx.notify()),
             cx.observe(&files, |this, _, cx| this.remember(cx)),
             cx.observe_window_bounds(window, |this, _, cx| this.remember(cx)),
+            cx.observe_window_activation(window, Self::tell_chats),
         ];
         let name = root.file_name().unwrap_or(root.as_os_str());
         let mut workspace = Self {
             name: name.to_string_lossy().into_owned().into(),
             root,
             state: state.to_owned(),
+            net,
+            unclaimed: Vec::new(),
+            chats,
+            agents,
+            middle: Middle::Chat,
+            middle_events: None,
+            drafts: Vec::new(),
+            middle_handle: cx.focus_handle(),
+            before_picker: None,
+            last_task: None,
             files,
             code,
             terminals,
@@ -161,6 +228,7 @@ impl Workspace {
             panes: Panes::new(
                 Shown {
                     side: true,
+                    chat: true,
                     code: false,
                     terminals: false,
                 },
@@ -185,6 +253,10 @@ impl Workspace {
 
     pub fn code(&self) -> &Entity<CodePane> {
         &self.code
+    }
+
+    pub fn chats(&self) -> &Entity<Chats> {
+        &self.chats
     }
 
     pub fn root(&self) -> &Path {
@@ -313,8 +385,9 @@ impl Workspace {
                     && self.picker.is_none()
                     && self.at(window, cx) == At::Elsewhere
                 {
-                    window.focus(&self.focus, cx);
+                    self.focus_main(window, cx);
                 }
+                self.tell_chats(window, cx);
             }
             CodeEvent::Changed
             | CodeEvent::Opened(_)
@@ -322,6 +395,367 @@ impl Workspace {
             | CodeEvent::Closed(_) => {}
         }
         self.note = None;
+        self.remember(cx);
+        cx.notify();
+    }
+
+    fn on_chats(
+        &mut self,
+        _: &Entity<Chats>,
+        event: &ChatsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ChatsEvent::Switched => self.show_chat(window, cx),
+            ChatsEvent::Changed | ChatsEvent::NeedsYou(_) => {}
+            ChatsEvent::Starting => {
+                let starting = self.net.update(cx, AgentNet::start_service);
+                tell_failure(starting, window, cx);
+            }
+            ChatsEvent::Queued(task) => {
+                let waiting = std::mem::take(&mut self.unclaimed);
+                for (id, text) in waiting {
+                    if id == *task {
+                        self.tell_owner(id, text, false, window, cx);
+                    } else {
+                        self.unclaimed.push((id, text));
+                    }
+                }
+            }
+            ChatsEvent::Resume(session) => {
+                let session = session.clone();
+                self.chats
+                    .update(cx, |chats, cx| chats.resume(session, window, cx));
+            }
+            ChatsEvent::OpenFile { path, line, column } => {
+                let place = Place {
+                    line: *line,
+                    column: *column,
+                };
+                self.open(path.clone(), place, window, cx).detach();
+            }
+            ChatsEvent::Run(command) => self.run_in_terminal(command.clone(), window, cx),
+        }
+        self.remember(cx);
+        cx.notify();
+    }
+
+    fn on_news(
+        &mut self,
+        _: &Entity<AgentNet>,
+        News { event, late }: &News,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(task), Some(text)) = (event.task_id, news(event)) {
+            self.tell_owner(task, text, *late, window, cx);
+        }
+        self.remember(cx);
+    }
+
+    /// Only the chat that queued a task hears about it.
+    fn tell_owner(
+        &mut self,
+        task: i64,
+        text: String,
+        late: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.chats.read(cx).owner_of(task, cx) {
+            Some(chat) => chat.update(cx, |chat, cx| chat.tell(&text, late, window, cx)),
+            None => {
+                self.unclaimed.push((task, text));
+                if self.unclaimed.len() > MAX_UNCLAIMED {
+                    self.unclaimed.remove(0);
+                }
+            }
+        }
+    }
+
+    fn on_agents(
+        &mut self,
+        _: &Entity<Agents>,
+        event: &AgentsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            AgentsEvent::Show(what) => self.show(what.clone(), window, cx),
+            AgentsEvent::Run(command) => self.run_in_terminal(command.clone(), window, cx),
+        }
+    }
+
+    fn run_in_terminal(
+        &mut self,
+        command: Vec<std::ffi::OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project.layout.terminals_open = true;
+        self.terminals.update(cx, |terminals, cx| {
+            terminals.start(Some(command), window, cx);
+        });
+        self.remember(cx);
+        cx.notify();
+    }
+
+    /// Puts an agent, the tasks or one of them where the chat is.
+    pub fn show(&mut self, what: Side, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_draft(cx);
+        let kept = self.drafts.iter().position(|(kept, _)| *kept == what);
+        let draft = kept.map(|index| self.drafts.swap_remove(index).1);
+        let draft = draft.unwrap_or_default();
+        let (net, root) = (self.net.clone(), self.root.clone());
+        let handle;
+        match &what {
+            Side::Agent(worker) => {
+                let worker = worker.clone();
+                let view = cx.new(|cx| AgentView::new(net, root, worker, &draft, window, cx));
+                handle = view.focus_handle(cx);
+                let events =
+                    cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                        AgentViewEvent::ShowTask(id) => this.show(Side::Task(*id), window, cx),
+                        AgentViewEvent::OpenFile { path, line, column } => {
+                            let place = Place {
+                                line: *line,
+                                column: *column,
+                            };
+                            this.open(path.clone(), place, window, cx).detach();
+                        }
+                    });
+                self.middle = Middle::Agent(view);
+                self.middle_events = Some(events);
+            }
+            Side::Tasks => {
+                let view = cx.new(|cx| TasksView::new(net, self.last_task, cx));
+                handle = view.focus_handle(cx);
+                let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                    let ShowTask(id) = event;
+                    this.show(Side::Task(*id), window, cx);
+                });
+                self.middle = Middle::Tasks(view);
+                self.middle_events = Some(events);
+            }
+            Side::Task(id) => {
+                let id = *id;
+                self.last_task = Some(id);
+                let view = cx.new(|cx| TaskView::new(net, root, id, &draft, window, cx));
+                handle = view.focus_handle(cx);
+                let events =
+                    cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                        TaskViewEvent::ShowAgent(worker) => {
+                            this.show(Side::Agent(worker.clone()), window, cx);
+                        }
+                        TaskViewEvent::Open { path, line } => {
+                            let place = Place {
+                                line: line.and_then(|line| u32::try_from(line).ok()),
+                                column: None,
+                            };
+                            this.open(path.clone(), place, window, cx).detach();
+                        }
+                    });
+                self.middle = Middle::Task(view);
+                self.middle_events = Some(events);
+            }
+        }
+        self.agents.update(cx, |agents, cx| {
+            agents.shown = Some(what);
+            cx.notify();
+        });
+        self.project.layout.chat_folded = false;
+        window.focus(&handle, cx);
+        self.tell_chats(window, cx);
+        cx.notify();
+    }
+
+    fn keep_draft(&mut self, cx: &App) {
+        let (what, composer) = match &self.middle {
+            Middle::Agent(view) => {
+                let view = view.read(cx);
+                (Side::Agent(view.worker().to_owned()), view.composer())
+            }
+            Middle::Task(view) => (Side::Task(view.read(cx).id()), view.read(cx).composer()),
+            Middle::Chat | Middle::Tasks(_) => return,
+        };
+        let text = composer.read(cx).text(cx);
+        if !text.trim().is_empty() {
+            self.drafts.push((what, text.to_string()));
+        }
+    }
+
+    pub fn agent_view(&self) -> Option<&Entity<AgentView>> {
+        match &self.middle {
+            Middle::Agent(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn task_view(&self) -> Option<&Entity<TaskView>> {
+        match &self.middle {
+            Middle::Task(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub fn agentnet(&self) -> &Entity<AgentNet> {
+        &self.net
+    }
+
+    fn toggle_agents(&mut self, _: &ToggleAgents, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.middle, Middle::Chat) {
+            self.show(Side::Tasks, window, cx);
+        } else if self.at(window, cx) == At::Agents {
+            self.show_chat(window, cx);
+        } else {
+            self.project.layout.chat_folded = false;
+            window.focus(&self.middle_focus(cx), cx);
+            cx.notify();
+        }
+    }
+
+    fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        match self.middle {
+            Middle::Task(_) => self.show(Side::Tasks, window, cx),
+            _ => self.show_chat(window, cx),
+        }
+    }
+
+    /// Goes through the tasks and every agent, in the order they're listed.
+    fn step_agents(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let workers = self.net.read(cx).workers();
+        let mut all = vec![Side::Tasks];
+        all.extend(
+            workers
+                .iter()
+                .map(|worker| Side::Agent(worker.name.clone())),
+        );
+        let now = match &self.middle {
+            Middle::Agent(view) => Side::Agent(view.read(cx).worker().to_owned()),
+            _ => Side::Tasks,
+        };
+        let now = all.iter().position(|side| *side == now).unwrap_or_default();
+        let step = if forward { 1 } else { all.len() - 1 };
+        let next = all.swap_remove((now + step) % all.len());
+        self.show(next, window, cx);
+    }
+
+    fn middle_focus(&self, cx: &App) -> FocusHandle {
+        match &self.middle {
+            Middle::Chat => self.chat(cx).focus_handle(cx),
+            Middle::Agent(view) => view.focus_handle(cx),
+            Middle::Tasks(view) => view.focus_handle(cx),
+            Middle::Task(view) => view.focus_handle(cx),
+        }
+    }
+
+    fn draw_middle(&self, cx: &App) -> AnyElement {
+        match &self.middle {
+            Middle::Chat => self.chat(cx).into_any_element(),
+            Middle::Agent(view) => self.in_middle(view.clone()),
+            Middle::Tasks(view) => self.in_middle(view.clone()),
+            Middle::Task(view) => self.in_middle(view.clone()),
+        }
+    }
+
+    fn in_middle(&self, view: impl IntoElement) -> AnyElement {
+        let handle = &self.middle_handle;
+        div()
+            .size_full()
+            .track_focus(handle)
+            .child(view)
+            .into_any_element()
+    }
+
+    /// A finished chat only counts as seen while it's on screen.
+    fn tell_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_chat = matches!(self.middle, Middle::Chat);
+        let in_front = is_chat && window.is_window_active() && self.chat_shown(cx);
+        self.chats.update(cx, |chats, cx| {
+            chats.shown = is_chat;
+            chats.set_in_front(in_front, cx);
+        });
+    }
+
+    /// Without open files the chat has the whole middle, folded or not.
+    fn chat_shown(&self, cx: &App) -> bool {
+        !self.project.layout.chat_folded || self.code.read(cx).is_empty()
+    }
+
+    fn show_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_draft(cx);
+        self.middle = Middle::Chat;
+        self.middle_events = None;
+        self.agents.update(cx, |agents, cx| {
+            agents.shown = None;
+            cx.notify();
+        });
+        self.project.layout.chat_folded = false;
+        window.focus(&self.chat(cx).focus_handle(cx), cx);
+        self.tell_chats(window, cx);
+        self.remember(cx);
+        cx.notify();
+    }
+
+    fn chat(&self, cx: &App) -> Entity<Chat> {
+        self.chats.read(cx).active().clone()
+    }
+
+    fn toggle_chat(&mut self, _: &ToggleChat, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_shown(cx) && !self.code.read(cx).is_empty() {
+            self.project.layout.chat_folded = true;
+            if self.at(window, cx) == At::Chat {
+                self.focus_main(window, cx);
+            }
+            self.tell_chats(window, cx);
+            self.remember(cx);
+            cx.notify();
+        } else {
+            self.show_chat(window, cx);
+        }
+    }
+
+    /// The selected code, or the whole file when nothing is selected.
+    fn send_to_chat(&mut self, _: &SendToChat, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.code.read(cx).active() {
+            let document = document.read(cx);
+            let path = document.path().map(Path::to_owned);
+            let attached = match (document.selected_lines(cx), path) {
+                (None, Some(path)) => Some(Attached::File(path)),
+                (None, None) => None,
+                (Some((text, first, last)), path) => Some(Attached::Code(Code {
+                    path,
+                    name: document.name().to_string(),
+                    first,
+                    last,
+                    text,
+                })),
+            };
+            if let Some(attached) = attached {
+                let composer = self.chat(cx).read(cx).composer().clone();
+                composer.update(cx, |composer, cx| composer.attach(attached, cx));
+            }
+        }
+        self.show_chat(window, cx);
+    }
+
+    /// Moves the divider next to the pane the keyboard is in.
+    fn resize(&mut self, wider: f32, taller: f32, window: &Window, cx: &mut Context<Self>) {
+        let at = self.at(window, cx);
+        let layout = &mut self.project.layout;
+        match at {
+            At::Files => layout.side = (layout.side + wider * RESIZE_STEP).clamp(160., 560.),
+            At::Code => layout.code = (layout.code + wider * RESIZE_STEP).max(280.),
+            At::Chat | At::Agents | At::Elsewhere => {
+                layout.code = (layout.code - wider * RESIZE_STEP).max(280.);
+            }
+            At::Terminal => {}
+        }
+        // The terminals are the only pane below another one.
+        let taller = if at == At::Terminal { taller } else { -taller };
+        layout.terminals = (layout.terminals + taller * RESIZE_STEP).max(80.);
+        self.panes = Panes::new(self.panes.shown, cx);
         self.remember(cx);
         cx.notify();
     }
@@ -352,10 +786,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The code when something is open, otherwise the window itself.
+    /// The code when something is open, otherwise the chat.
     fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = if self.code.read(cx).is_empty() {
-            self.focus.clone()
+            self.middle_focus(cx)
         } else {
             self.code.focus_handle(cx)
         };
@@ -370,6 +804,10 @@ impl Workspace {
             At::Code
         } else if inside(self.files.focus_handle(cx)) {
             At::Files
+        } else if matches!(self.middle, Middle::Chat) && inside(self.chat(cx).focus_handle(cx)) {
+            At::Chat
+        } else if inside(self.middle_handle.clone()) {
+            At::Agents
         } else {
             At::Elsewhere
         }
@@ -416,6 +854,9 @@ impl Workspace {
             At::Files => self
                 .files
                 .update(cx, |files, cx| files.new_file(&files::NewFile, window, cx)),
+            At::Chat | At::Agents => {
+                self.chats.update(cx, |chats, cx| chats.start(window, cx));
+            }
             At::Code | At::Elsewhere => self.code.update(cx, |code, cx| code.new_file(window, cx)),
         }
     }
@@ -425,6 +866,10 @@ impl Workspace {
             At::Terminal => self
                 .terminals
                 .update(cx, |terminals, cx| terminals.close_active(window, cx)),
+            At::Chat => self
+                .chats
+                .update(cx, |chats, cx| chats.close_active(window, cx)),
+            At::Agents => self.show_chat(window, cx),
             _ => self
                 .code
                 .update(cx, |code, cx| code.close_active(window, cx)),
@@ -436,6 +881,8 @@ impl Workspace {
             At::Terminal => self
                 .terminals
                 .update(cx, |terminals, cx| terminals.next(window, cx)),
+            At::Chat => self.chats.update(cx, |chats, cx| chats.next(window, cx)),
+            At::Agents => self.step_agents(true, window, cx),
             _ => self.code.update(cx, |code, cx| code.next(window, cx)),
         }
     }
@@ -445,13 +892,20 @@ impl Workspace {
             At::Terminal => self
                 .terminals
                 .update(cx, |terminals, cx| terminals.previous(window, cx)),
+            At::Chat => self
+                .chats
+                .update(cx, |chats, cx| chats.previous(window, cx)),
+            At::Agents => self.step_agents(false, window, cx),
             _ => self.code.update(cx, |code, cx| code.previous(window, cx)),
         }
     }
 
     fn switch_pane(&mut self, _: &SwitchPane, window: &mut Window, cx: &mut Context<Self>) {
         if self.at(window, cx) == At::Code {
-            window.focus(&self.focus, cx);
+            self.project.layout.chat_folded = false;
+            window.focus(&self.middle_focus(cx), cx);
+            self.tell_chats(window, cx);
+            self.remember(cx);
         } else {
             self.focus_main(window, cx);
         }
@@ -537,6 +991,9 @@ impl Workspace {
             Mode::Project => self.selected_text(cx).unwrap_or(self.searched.clone()),
             Mode::File | Mode::Line => SharedString::default(),
         };
+        if self.picker.is_none() {
+            self.before_picker = window.focused(cx);
+        }
         let index = self.index.clone();
         let root = self.root.clone();
         let picker = cx.new(|cx| Picker::new(mode, index, root, &text, window, cx));
@@ -570,7 +1027,10 @@ impl Workspace {
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
-        self.focus_main(window, cx);
+        match self.before_picker.take() {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_main(window, cx),
+        }
         cx.notify();
     }
 
@@ -629,7 +1089,11 @@ impl Workspace {
                 column,
             })
         });
+        let chats = self.chats.read(cx);
         Project {
+            chats: chats.saved(cx),
+            active_chat: chats.active_index(),
+            last_event: self.net.read(cx).last_event(),
             files: files.collect(),
             active: code.active_index(),
             open_folders: self
@@ -669,7 +1133,8 @@ impl Workspace {
             .map(crate::document::Document::name)
             .collect();
         let running = self.terminals.read(cx).running(cx);
-        if unsaved.is_empty() && running.is_empty() {
+        let working = self.chats.read(cx).working(cx);
+        if unsaved.is_empty() && running.is_empty() && working.is_empty() {
             return true;
         }
         let mut lines = Vec::new();
@@ -678,6 +1143,9 @@ impl Workspace {
         }
         if !running.is_empty() {
             lines.push(format!("Still running: {}.", running.join(", ")));
+        }
+        if !working.is_empty() {
+            lines.push(format!("Chats still working: {}.", working.join(", ")));
         }
         let can_save = !unsaved.is_empty();
         let this = cx.entity().downgrade();
@@ -772,6 +1240,20 @@ impl Workspace {
                     )
                     .child(
                         button(
+                            "chat",
+                            if layout.chat_folded {
+                                IconName::PanelRightOpen
+                            } else {
+                                IconName::PanelRightClose
+                            },
+                            "Chat (Cmd+Alt+B)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_chat(&ToggleChat, window, cx);
+                        })),
+                    )
+                    .child(
+                        button(
                             "terminal",
                             if layout.terminals_open {
                                 IconName::PanelBottom
@@ -803,9 +1285,11 @@ impl Workspace {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let hints = keymap::short_hints(match self.at(window, cx) {
+            At::Chat => keymap::Place::Chat,
             At::Code => keymap::Place::Code,
             At::Terminal => keymap::Place::Terminal,
             At::Files => keymap::Place::Files,
+            At::Agents => keymap::Place::Agents,
             At::Elsewhere => keymap::Place::Everywhere,
         });
         let code = self.code.read(cx);
@@ -895,7 +1379,14 @@ impl Workspace {
                 h_flex()
                     .items_start()
                     .gap_6()
-                    .child(group("Everywhere", keymap::Place::Everywhere))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_5()
+                            .child(group("Everywhere", keymap::Place::Everywhere))
+                            .child(group("In the chat", keymap::Place::Chat)),
+                    )
                     .child(group("In the code", keymap::Place::Code)),
             )
     }
@@ -920,14 +1411,19 @@ impl Workspace {
         };
         let Shown {
             side,
+            chat,
             code,
             terminals,
         } = self.panes.shown;
+        let chats = size(&self.panes.side, 0).filter(|_| side);
+        let agents = size(&self.panes.side, 2).filter(|_| side);
         let side = size(&self.panes.columns, 0).filter(|_| side);
-        let code = size(&self.panes.middle, 1).filter(|_| code);
+        let code = size(&self.panes.middle, 1).filter(|_| chat && code);
         let terminals = size(&self.panes.rows, 1).filter(|_| terminals);
         let layout = &mut self.project.layout;
         layout.side = side.unwrap_or(layout.side);
+        layout.chats = chats.unwrap_or(layout.chats);
+        layout.agents = agents.unwrap_or(layout.agents);
         layout.code = code.unwrap_or(layout.code);
         layout.terminals = terminals.unwrap_or(layout.terminals);
         self.remember(cx);
@@ -937,6 +1433,7 @@ impl Workspace {
         let layout = self.project.layout.clone();
         let shown = Shown {
             side: !layout.side_folded,
+            chat: self.chat_shown(cx),
             code: !self.code.read(cx).is_empty(),
             terminals: layout.terminals_open,
         };
@@ -951,16 +1448,63 @@ impl Workspace {
         let middle = h_resizable("middle")
             .with_state(&self.panes.middle)
             .on_resize(resized.clone())
-            .when(!shown.code, |group| {
-                group.child(resizable_panel().child(div().size_full()))
-            })
-            .when(shown.code, |group| {
+            .when(shown.chat, |group| {
                 group.child(
                     resizable_panel()
-                        .size_range(any(280.))
-                        .child(self.code.clone()),
+                        .size_range(any(320.))
+                        .child(self.draw_middle(cx)),
                 )
+            })
+            .when(shown.code, |group| {
+                let code = resizable_panel()
+                    .size_range(any(280.))
+                    .child(self.code.clone());
+                // Alone it takes all there is.
+                group.child(if shown.chat {
+                    code.size(px(layout.code)).fixed()
+                } else {
+                    code
+                })
             });
+        let side = v_resizable("side")
+            .with_state(&self.panes.side)
+            .on_resize(resized.clone())
+            .child(
+                resizable_panel()
+                    .size(px(layout.chats))
+                    .size_range(any(56.))
+                    .fixed()
+                    .child(self.chats.clone()),
+            )
+            .child(
+                resizable_panel().size_range(any(80.)).child(
+                    v_flex()
+                        .size_full()
+                        .child(
+                            heading("Files", cx).child(
+                                Button::new("new file")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("New file")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.files.focus_handle(cx), cx);
+                                        this.files.update(cx, |files, cx| {
+                                            files.new_file(&files::NewFile, window, cx);
+                                        });
+                                    })),
+                            ),
+                        )
+                        .child(div().flex_1().min_h_0().child(self.files.clone())),
+                ),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(layout.agents))
+                    .size_range(any(56.))
+                    .fixed()
+                    .child(self.agents.clone()),
+            );
         let rows = v_resizable("rows")
             .with_state(&self.panes.rows)
             .on_resize(resized.clone())
@@ -983,12 +1527,7 @@ impl Workspace {
                         .size(px(layout.side))
                         .size_range(px(160.)..px(560.))
                         .fixed()
-                        .child(
-                            v_flex()
-                                .size_full()
-                                .bg(cx.theme().sidebar)
-                                .child(self.files.clone()),
-                        ),
+                        .child(v_flex().size_full().bg(cx.theme().sidebar).child(side)),
                 )
             })
             .child(resizable_panel().child(rows))
@@ -1026,6 +1565,22 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::switch_pane))
+            .on_action(cx.listener(Self::toggle_chat))
+            .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::send_to_chat))
+            .on_action(cx.listener(|this, _: &Narrower, window, cx| {
+                this.resize(-1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Wider, window, cx| {
+                this.resize(1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Shorter, window, cx| {
+                this.resize(0., -1., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Taller, window, cx| {
+                this.resize(0., 1., window, cx);
+            }))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::find_next))

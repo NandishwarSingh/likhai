@@ -21,6 +21,8 @@ pub struct Project {
     pub open_folders: BTreeSet<PathBuf>,
     pub chats: Vec<Chat>,
     pub active_chat: usize,
+    /// The newest agentNet event the chats have heard of.
+    pub last_event: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -52,7 +54,7 @@ impl Default for Layout {
             code: 640.,
             terminals: 260.,
             chats: 150.,
-            agents: 170.,
+            agents: 220.,
             side_folded: false,
             chat_folded: false,
             terminals_open: false,
@@ -76,6 +78,8 @@ pub struct Chat {
     pub session: Option<String>,
     /// Typed but not sent.
     pub draft: String,
+    /// The agentNet tasks it queued, to know what news belongs to it.
+    pub tasks: BTreeSet<i64>,
 }
 
 /// What holds for every project.

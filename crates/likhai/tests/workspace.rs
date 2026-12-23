@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::component::{Root, ThemeMode, WindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use likhai::boss::Programs;
 use likhai::code_pane::Place;
 use likhai::workspace::Workspace;
 use tempfile::{TempDir, tempdir};
@@ -37,6 +38,8 @@ fn start(cx: &mut TestAppContext) {
         likhai::files::bind(cx);
         likhai::picker::bind(cx);
         likhai::terminal::bind(cx);
+        likhai::composer::bind(cx);
+        likhai::chat::bind(cx);
     });
     // The watcher's news comes from a thread of its own.
     cx.executor().allow_parking();
@@ -49,7 +52,8 @@ fn window<'a>(
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     let mut opened = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(project, state, window, cx).unwrap());
+        let workspace =
+            cx.new(|cx| Workspace::new(project, state, Programs::default(), window, cx).unwrap());
         opened = Some(workspace.clone());
         Root::new(workspace, window, cx)
     });

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{self, Editor, EditorState, InputEvent, Position, Rope};
+use gpui_kit::component::input::{
+    self, Editor, EditorState, InputEvent, Position, Rope, RopeExt as _,
+};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -186,6 +188,30 @@ impl Document {
             .map(|(range, _)| editor.text().slice(range.clone()).chars().count())
             .sum();
         (place.line + 1, place.character + 1, selected)
+    }
+
+    /// The lines a selection touches, whole, with the first and last one's
+    /// numbers from 1. None when nothing is selected.
+    pub fn selected_lines(&self, cx: &App) -> Option<(String, u32, u32)> {
+        let editor = self.editor.read(cx);
+        let text = editor.text();
+        let selections = editor.selections();
+        let start = selections.iter().map(|(range, _)| range.start).min()?;
+        let end = selections.iter().map(|(range, _)| range.end).max()?;
+        if start == end {
+            return None;
+        }
+        let first = text.offset_to_point(start).row;
+        let end = text.offset_to_point(end);
+        // Up to the very start of a line doesn't take that line in.
+        let last = if end.column == 0 {
+            end.row - 1
+        } else {
+            end.row
+        };
+        let lines = text.line_start_offset(first)..text.line_end_offset(last);
+        let number = |row: usize| u32::try_from(row + 1).unwrap_or(u32::MAX);
+        Some((text.slice(lines).to_string(), number(first), number(last)))
     }
 
     /// The file was renamed or moved in the tree.

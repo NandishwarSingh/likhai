@@ -1,17 +1,32 @@
 //! The app. `main.rs` only starts it, so that examples and tests can use the
 //! same parts.
 
+pub mod agent_view;
+pub mod agentnet;
+pub mod agents;
+pub mod ask;
+pub mod assets;
+pub mod boss;
+pub mod chat;
+pub mod chats;
 pub mod code;
 pub mod code_pane;
+pub mod composer;
+pub mod confirm;
+pub mod diff;
 pub mod document;
 pub mod files;
 pub mod keymap;
 pub mod languages;
+pub mod message;
 pub mod picker;
 pub mod state;
 pub mod syntax;
 pub mod tabs;
+pub mod task_view;
+pub mod tasks_view;
 pub mod terminal;
 pub mod terminals;
 pub mod theme;
+pub mod transcript;
 pub mod workspace;

@@ -11,6 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::confirm::confirm;
 use crate::tabs;
 use crate::terminal::{Terminal, TerminalEvent};
 
@@ -163,43 +164,16 @@ impl Terminals {
             return;
         };
         let this = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let stop = {
-                let (this, terminal) = (this.clone(), terminal.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    _ = this.update(cx, |this, cx| this.remove(&terminal, window, cx));
-                }
-            };
-            let (on_enter, on_click) = (stop.clone(), stop);
-            dialog
-                .title(format!("Stop {program}?"))
-                .w(px(420.))
-                .child("It's still running in this terminal, and closing the tab stops it.")
-                .on_ok(move |_, window, cx| {
-                    on_enter(window, cx);
-                    true
-                })
-                .footer(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("cancel")
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("stop")
-                                .danger()
-                                .label("Stop and close")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    on_click(window, cx);
-                                }),
-                        ),
-                )
-        });
+        confirm(
+            format!("Stop {program}?"),
+            "It's still running in this terminal, and closing the tab stops it.",
+            "Stop and close",
+            move |window, cx| {
+                _ = this.update(cx, |this, cx| this.remove(&terminal, window, cx));
+            },
+            window,
+            cx,
+        );
     }
 
     /// Dropping the terminal ends what runs in it.

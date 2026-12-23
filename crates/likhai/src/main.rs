@@ -3,10 +3,13 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{ThemeMode, TitleBar};
 use gpui_kit::*;
+use likhai::boss::Programs;
 use likhai::code_pane::Place;
 use likhai::state::{self, Project, Settings};
 use likhai::workspace::Workspace;
-use likhai::{files, keymap, picker, syntax, terminal, theme};
+use likhai::{
+    chat, composer, files, keymap, picker, syntax, task_view, tasks_view, terminal, theme,
+};
 
 fn main() {
     let folder = env::args_os().nth(1).map_or_else(
@@ -20,7 +23,7 @@ fn main() {
         (folder, None)
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(likhai::assets::Icons)
         .run(move |cx| {
             gpui_kit::init(cx);
             let light = Settings::load(&state::folder()).light;
@@ -35,6 +38,10 @@ fn main() {
             files::bind(cx);
             picker::bind(cx);
             terminal::bind(cx);
+            composer::bind(cx);
+            chat::bind(cx);
+            tasks_view::bind(cx);
+            task_view::bind(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -65,13 +72,14 @@ fn open_window(folder: PathBuf, file: Option<PathBuf>, cx: &mut App) {
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
-            let mut workspace = match Workspace::new(&root, &state::folder(), window, cx) {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("likhai: {error:#}");
-                    std::process::exit(1);
-                }
-            };
+            let mut workspace =
+                match Workspace::new(&root, &state::folder(), Programs::find(), window, cx) {
+                    Ok(workspace) => workspace,
+                    Err(error) => {
+                        eprintln!("likhai: {error:#}");
+                        std::process::exit(1);
+                    }
+                };
             if let Some(file) = file {
                 workspace.open(file, Place::default(), window, cx).detach();
             }
