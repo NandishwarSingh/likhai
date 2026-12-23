@@ -665,6 +665,16 @@ fn summarize(input: &Value, first: impl FnOnce() -> Option<String>) -> String {
         .unwrap_or_default()
 }
 
+/// What a tool call is about: one short line, and the whole input with a
+/// `key: value` line for each part.
+pub fn describe_tool(input: &Value) -> (String, String) {
+    let first = || {
+        let mut values = input.as_object()?.values();
+        Some(values.find_map(Value::as_str)?.to_owned())
+    };
+    (summarize(input, first), describe(input))
+}
+
 fn describe(input: &Value) -> String {
     let show = |value: &Value| match value {
         Value::String(text) => clean(text),
@@ -692,7 +702,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// Keeps the end, where a command says how it went.
-fn keep_end(mut text: String) -> ToolOutput {
+pub fn keep_end(mut text: String) -> ToolOutput {
     let cut = text.len() > MAX_OUTPUT;
     if cut {
         let start = text.ceil_char_boundary(text.len() - MAX_OUTPUT);
@@ -703,7 +713,7 @@ fn keep_end(mut text: String) -> ToolOutput {
 
 /// Removes terminal escape codes, and control characters except newline and
 /// tab.
-pub(crate) fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     Cleaner::default().push(text, &mut cleaned);
     cleaned

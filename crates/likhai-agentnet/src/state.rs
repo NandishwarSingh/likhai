@@ -78,6 +78,15 @@ pub enum TaskState {
     Other(String),
 }
 
+/// What the test command said about a task's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// It hasn't run, or there is none.
+    None,
+    Passed,
+    Failed,
+}
+
 /// A task without its long texts, which [`Reader::task`] gives.
 ///
 /// Times are unix milliseconds, and `None` when not set.
@@ -88,6 +97,7 @@ pub struct Task {
     /// The start of the instructions, up to 200 characters.
     pub title: String,
     pub state: TaskState,
+    pub check: Check,
     /// The worker that has it, or `None` while it waits for one.
     pub worker: Option<String>,
     /// The worker it was meant for, if one was asked for.
@@ -124,7 +134,8 @@ pub struct AgentEvent {
 }
 
 const TASK_COLUMNS: &str = "id, repo, substr(instructions, 1, 200) AS title, state, worker, \
-     want_worker, model, effort, attempts, created_at, started_at, finished_at, not_before";
+     want_worker, model, effort, attempts, created_at, started_at, finished_at, not_before, \
+     substr(verify, 1, 6) AS check_said";
 
 impl Reader {
     /// Opens the database at `path`, normally `$HOME/.agentnet/agentnet.db`.
@@ -321,6 +332,11 @@ fn read_task(row: &Row) -> rusqlite::Result<Task> {
             "needs-input" => TaskState::NeedsInput,
             "cancelled" => TaskState::Cancelled,
             other => TaskState::Other(other.to_owned()),
+        },
+        check: match text(row, "check_said")?.as_str() {
+            "passed" => Check::Passed,
+            "failed" => Check::Failed,
+            _ => Check::None,
         },
         worker: set_text(row, "worker")?,
         want_worker: set_text(row, "want_worker")?,

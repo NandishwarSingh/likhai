@@ -13,7 +13,10 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::{log::clean, state::send_signal};
+use crate::{
+    log::clean,
+    state::{WorkerKind, send_signal},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How much output is kept while a command runs.
@@ -44,26 +47,38 @@ impl Commands {
 
     /// Cancels a task. Blocks.
     pub fn cancel_task(&self, id: i64) -> Result<String> {
-        self.run(&["task", "cancel", &task_id(id)?])
+        self.run(&["cancel", &task_id(id)?])
     }
 
     /// Answers the question a task is waiting on. Blocks.
     pub fn answer_task(&self, id: i64, text: &str) -> Result<String> {
         ensure!(!text.trim().is_empty(), "the answer is empty");
-        // A leading space keeps the text from being read as an option, and
-        // means nothing to the worker.
-        let text = if text.starts_with('-') {
-            format!(" {text}")
-        } else {
-            text.to_owned()
-        };
-        self.run(&["task", "answer", &task_id(id)?, &text])
+        self.run(&["answer", &task_id(id)?, &never_an_option(text)])
     }
 
-    /// Adds a worker. Blocks.
-    pub fn add_worker(&self, name: &str) -> Result<String> {
+    /// Queues a task for one worker. `test` may be empty. Blocks.
+    pub fn new_task(&self, text: &str, repo: &Path, worker: &str, test: &str) -> Result<String> {
+        ensure!(!text.trim().is_empty(), "the task is empty");
+        check_name(worker)?;
+        let repo = repo.to_str();
+        let repo = repo.context("the path of the project isn't valid text")?;
+        let text = never_an_option(text);
+        let mut args = vec!["task", &text, "--repo", repo, "--worker", worker];
+        if !test.trim().is_empty() {
+            args.extend(["--test", test]);
+        }
+        self.run(&args)
+    }
+
+    /// Adds a worker, which still has to be logged in. Blocks.
+    pub fn add_worker(&self, name: &str, kind: WorkerKind) -> Result<String> {
         check_name(name)?;
-        self.run(&["add", name])
+        let kind = match &kind {
+            WorkerKind::CommandCode => "command-code",
+            WorkerKind::Claude => "claude",
+            WorkerKind::Other(kind) => kind,
+        };
+        self.run(&["add", name, "--kind", kind, "--no-login"])
     }
 
     /// Removes a worker. Blocks, and doesn't ask first.
@@ -88,7 +103,7 @@ impl Commands {
 
     fn run(&self, args: &[&str]) -> Result<String> {
         // The answer to a task can be long or private, so errors leave it out.
-        let name = format!("agentNet {}", args[..args.len().min(2)].join(" "));
+        let name = format!("agentNet {}", args[0]);
         let mut child = Command::new(&self.program)
             .args(args)
             .stdin(Stdio::null())
@@ -129,21 +144,21 @@ impl Commands {
     }
 }
 
-/// Looks for `agentNet` in PATH and then in the usual folders, because an app
+/// Looks for a program in PATH and then in the usual folders, because an app
 /// started from the Dock has a short PATH.
-pub fn find_program() -> Option<PathBuf> {
+pub fn find_program(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
     let home = env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"));
     let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
-    find_in(env::split_paths(&path).chain(home).chain(usual))
+    find_in(env::split_paths(&path).chain(home).chain(usual), name)
 }
 
-fn find_in(folders: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+fn find_in(folders: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
     folders
         .into_iter()
         // A relative folder would depend on the project that is open.
         .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join("agentNet"))
+        .map(|folder| folder.join(name))
         .find(|file| {
             file.metadata()
                 .is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
@@ -158,6 +173,13 @@ fn check_name(name: &str) -> Result<()> {
          and doesn't start with a dash"
     );
     Ok(())
+}
+
+/// A leading space keeps text from being read as an option, and means nothing
+/// to the worker.
+fn never_an_option(text: &str) -> String {
+    let space = if text.starts_with('-') { " " } else { "" };
+    format!("{space}{text}")
 }
 
 fn task_id(id: i64) -> Result<String> {
@@ -238,15 +260,23 @@ mod tests {
         let args = || fs::read_to_string(folder.path().join("args")).unwrap();
 
         assert_eq!(commands.cancel_task(12).unwrap(), "fine");
-        assert_eq!(args(), "[task][cancel][12]");
+        assert_eq!(args(), "[cancel][12]");
         commands
             .answer_task(3, "use $HOME; `ls` \"a\"\n'b'")
             .unwrap();
-        assert_eq!(args(), "[task][answer][3][use $HOME; `ls` \"a\"\n'b']");
+        assert_eq!(args(), "[answer][3][use $HOME; `ls` \"a\"\n'b']");
         commands.answer_task(3, "--force").unwrap();
-        assert_eq!(args(), "[task][answer][3][ --force]");
-        commands.add_worker("claude-2").unwrap();
-        assert_eq!(args(), "[add][claude-2]");
+        assert_eq!(args(), "[answer][3][ --force]");
+        commands.add_worker("claude-2", WorkerKind::Claude).unwrap();
+        assert_eq!(args(), "[add][claude-2][--kind][claude][--no-login]");
+        let repo = Path::new("/work/a b");
+        commands.new_task("- fix it", repo, "cc-b", "").unwrap();
+        assert_eq!(
+            args(),
+            "[task][ - fix it][--repo][/work/a b][--worker][cc-b]"
+        );
+        commands.new_task("fix", repo, "cc-b", "make test").unwrap();
+        assert!(args().ends_with("[--worker][cc-b][--test][make test]"));
         commands.remove_worker("claude-2").unwrap();
         assert_eq!(args(), "[rm][claude-2]");
         commands.start_service().unwrap();
@@ -258,12 +288,13 @@ mod tests {
         let (folder, commands) = fake("touch ran");
         let long = "a".repeat(41);
         for name in ["", "-rf", "a b", "a/b", "é", "a\n", long.as_str()] {
-            assert!(commands.add_worker(name).is_err());
+            assert!(commands.add_worker(name, WorkerKind::Claude).is_err());
             assert!(commands.remove_worker(name).is_err());
             assert!(commands.login_command(name).is_err());
         }
         assert!(commands.cancel_task(-1).is_err());
         assert!(commands.answer_task(1, " \n").is_err());
+        assert!(commands.new_task(" ", Path::new("/x"), "a", "").is_err());
         assert!(!folder.path().join("ran").exists());
         assert!(check_name(&"a".repeat(40)).is_ok());
     }
@@ -273,7 +304,7 @@ mod tests {
         let (_folder, commands) =
             fake("i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo \"line $i\"; done; exit 3");
         let error = commands.cancel_task(1).unwrap_err().to_string();
-        assert!(error.contains("agentNet task cancel failed"), "{error}");
+        assert!(error.contains("agentNet cancel failed"), "{error}");
         assert!(error.contains("line 21\n"), "{error}");
         assert!(error.ends_with("line 30"), "{error}");
         assert!(!error.contains("line 20\n"), "{error}");
@@ -282,7 +313,7 @@ mod tests {
     #[test]
     fn a_hanging_program_is_killed_with_its_children() {
         let (folder, mut commands) = fake("echo waiting >&2; sleep 60 & echo $! > pid; wait");
-        commands.timeout = Duration::from_secs(1);
+        commands.timeout = Duration::from_secs(3);
         let start = Instant::now();
         let error = commands.start_service().unwrap_err().to_string();
         assert!(start.elapsed() < Duration::from_secs(20));
@@ -326,7 +357,7 @@ mod tests {
         let bad = tempfile::tempdir().unwrap();
         fs::write(bad.path().join("agentNet"), "").unwrap();
         let folders = [bad.path(), good.path()].map(Path::to_path_buf);
-        assert_eq!(find_in(folders), Some(commands.program));
-        assert_eq!(find_in([bad.path().to_path_buf()]), None);
+        assert_eq!(find_in(folders, "agentNet"), Some(commands.program));
+        assert_eq!(find_in([bad.path().to_path_buf()], "agentNet"), None);
     }
 }

@@ -9,8 +9,10 @@ mod log;
 mod state;
 
 pub use commands::{Commands, find_program};
-pub use log::{Change, Entry, EntryKind, LogReader, ToolOutput, ToolStatus};
+pub use log::{
+    Change, Entry, EntryKind, LogReader, ToolOutput, ToolStatus, clean, describe_tool, keep_end,
+};
 pub use state::{
-    AgentEvent, Reader, Snapshot, State, Task, TaskDetails, TaskFiles, TaskState, Worker,
+    AgentEvent, Check, Reader, Snapshot, State, Task, TaskDetails, TaskFiles, TaskState, Worker,
     WorkerKind, WorkerState,
 };
