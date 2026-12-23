@@ -17,6 +17,6 @@ mod uri;
 
 pub use client::{Client, Event, Level, RequestError, RequestId, ServerSpec};
 pub use servers::{
-    Language, Manager, ManagerEvent, ServerChoice, find_server, language_id, search_path,
+    Condition, Language, Manager, ManagerEvent, ServerChoice, find_server, language_id, search_path,
 };
 pub use uri::{path_to_uri, uri_to_path};

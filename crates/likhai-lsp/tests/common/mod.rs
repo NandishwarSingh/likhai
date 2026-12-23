@@ -42,6 +42,7 @@ pub fn fake_spec() -> ServerSpec {
         ],
         env: vec![(ASKED.into(), "1".into())],
         initialization_options: Some(json!({ "from": "the spec" })),
+        settings: json!({ "python": { "pythonPath": "/venv/bin/python" } }),
     }
 }
 

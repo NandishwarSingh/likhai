@@ -148,7 +148,9 @@ impl Commands {
 /// started from the Dock has a short PATH.
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
-    let home = env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"));
+    let home = env::var_os("HOME").into_iter();
+    let home =
+        home.flat_map(|home| [".local/bin", ".cargo/bin"].map(|bin| Path::new(&home).join(bin)));
     let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
     find_in(env::split_paths(&path).chain(home).chain(usual), name)
 }

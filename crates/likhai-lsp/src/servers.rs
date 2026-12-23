@@ -15,6 +15,7 @@ use lsp_types::{
     DidSaveTextDocumentParams, TextDocumentContentChangeEvent, TextDocumentIdentifier,
     TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
 };
+use serde_json::{Value, json};
 
 use crate::client::{Client, Event, ServerSpec, deadline};
 use crate::uri::path_to_uri;
@@ -64,6 +65,8 @@ fn known(path: &Path) -> Option<(Language, &'static str)> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+// There is only ever one, and it is taken apart right away.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerChoice {
     Found(ServerSpec),
     Missing {
@@ -100,7 +103,15 @@ pub fn find_server(language: Language, search: &dyn Fn(&str) -> Option<PathBuf>)
             Some(("pyright-langserver", &["--stdio"])),
             "npm install -g basedpyright",
         ),
-        Language::Java => (("jdtls", &[]), None, "brew install jdtls"),
+        // Otherwise it leaves its own project files in the folder of every project.
+        Language::Java => (
+            (
+                "jdtls",
+                &["--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false"],
+            ),
+            None,
+            "brew install jdtls",
+        ),
     };
     for (program, args) in [Some(first), second].into_iter().flatten() {
         if let Some(path) = search(program) {
@@ -110,6 +121,7 @@ pub fn find_server(language: Language, search: &dyn Fn(&str) -> Option<PathBuf>)
                 args: args.iter().map(|&arg| arg.into()).collect(),
                 env: Vec::new(),
                 initialization_options: None,
+                settings: Value::Null,
             });
         }
     }
@@ -117,6 +129,33 @@ pub fn find_server(language: Language, search: &dyn Fn(&str) -> Option<PathBuf>)
         program: first.0,
         install,
     }
+}
+
+/// What a server should know about the project it runs in.
+fn settings(language: Language, root: &Path) -> Value {
+    if language != Language::Python {
+        return Value::Null;
+    }
+    let mut settings = json!({
+        // Its own default marks nearly every line of a project without type hints.
+        "basedpyright": { "analysis": { "typeCheckingMode": "standard" } },
+    });
+    if let Some(python) = project_python(root) {
+        settings["python"] = json!({ "pythonPath": python });
+    }
+    settings
+}
+
+/// The Python of the project's own virtual environment, or of the one that is active.
+fn project_python(root: &Path) -> Option<PathBuf> {
+    let active = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let own = [".venv", "venv", "env"].map(|name| root.join(name));
+    own.into_iter()
+        .chain(active)
+        // Without this file it is just a folder with that name.
+        .filter(|folder| folder.join("pyvenv.cfg").is_file())
+        .map(|folder| folder.join("bin/python"))
+        .find(|python| python.is_file())
 }
 
 /// Finds a program in the folders of PATH.
@@ -152,6 +191,17 @@ pub enum ManagerEvent {
         root: PathBuf,
         reason: String,
     },
+}
+
+/// See [`Manager::condition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// It hasn't said yet what it can do. Requests wait until it has.
+    Starting,
+    Ready,
+    /// None is installed.
+    Missing,
+    GaveUp,
 }
 
 /// Runs one server for each language and project root that has files open.
@@ -220,20 +270,35 @@ impl Manager {
             // It gets every open file once it has started.
             Some(Status::Starting | Status::GaveUp) => {}
             // It may have been installed since the last time.
-            Some(Status::Missing) | None => {
-                let run = state.next_run();
-                state.servers.insert(key.clone(), Server::new(run));
-                let shared = self.shared.clone();
-                let started = thread::Builder::new()
-                    .name("lsp-start".into())
-                    .spawn(move || shared.start(key.clone(), run));
-                if started.is_err() {
-                    // The next file that is opened tries again.
-                    state.servers.remove(&file.key);
-                }
-            }
+            Some(Status::Missing) | None => self.launch(state, key),
         }
         state.files.insert(path, file);
+    }
+
+    fn launch(&self, state: &mut State, key: Key) {
+        let run = state.next_run();
+        state.servers.insert(key.clone(), Server::new(run));
+        let shared = self.shared.clone();
+        let started = thread::Builder::new().name("lsp-start".into()).spawn({
+            let key = key.clone();
+            move || shared.start(key, run)
+        });
+        if started.is_err() {
+            // The next file that is opened tries again.
+            state.servers.remove(&key);
+        }
+    }
+
+    /// Looks again for the servers that weren't installed, for the files that are open.
+    pub fn retry(&self) {
+        let mut guard = self.shared.lock();
+        let state = &mut *guard;
+        let missing = state.servers.iter();
+        let missing = missing.filter(|(_, server)| matches!(server.status, Status::Missing));
+        let keys: Vec<_> = missing.map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            self.launch(state, key);
+        }
     }
 
     /// Call this on every edit, with the whole new text.
@@ -292,6 +357,18 @@ impl Manager {
         if last {
             state.servers.remove(&file.key);
         }
+    }
+
+    /// How the server of an open file is doing. `None` for a file that isn't open.
+    pub fn condition(&self, path: &Path) -> Option<Condition> {
+        let state = self.shared.lock();
+        let file = state.files.get(&absolute(path))?;
+        Some(match &state.servers.get(&file.key)?.status {
+            Status::Running(client) if client.abilities().is_some() => Condition::Ready,
+            Status::Running(_) | Status::Starting => Condition::Starting,
+            Status::Missing => Condition::Missing,
+            Status::GaveUp => Condition::GaveUp,
+        })
     }
 
     /// The server of an open file, for sending it requests. `None` while it isn't running.
@@ -452,7 +529,10 @@ impl Shared {
     /// Gives up quietly when `run` is no longer the server that is wanted.
     fn start(self: &Arc<Self>, key: Key, run: u64) {
         let spec = match find_server(key.language, &*self.search) {
-            ServerChoice::Found(spec) => spec,
+            ServerChoice::Found(spec) => ServerSpec {
+                settings: settings(key.language, &key.root),
+                ..spec
+            },
             ServerChoice::Missing { program, install } => {
                 return self.report_missing(&key, run, program, install);
             }
@@ -620,7 +700,10 @@ mod tests {
             ("vscode-css-language-server", vec!["--stdio"]),
             ("rust-analyzer", vec![]),
             ("basedpyright-langserver", vec!["--stdio"]),
-            ("jdtls", vec![]),
+            (
+                "jdtls",
+                vec!["--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false"],
+            ),
         ];
         for (language, (program, args)) in ALL.into_iter().zip(expected) {
             let choice = find_server(language, &|name| Some(Path::new("/bin").join(name)));
@@ -678,6 +761,30 @@ mod tests {
         // The first one is five minutes ago now.
         assert!(restarts.allow(at(300)));
         assert!(!restarts.allow(at(301)));
+    }
+
+    #[test]
+    fn python_is_the_one_of_the_project() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let python = |settings: Value| settings["python"]["pythonPath"].clone();
+        let make = |name: &str| {
+            std::fs::create_dir_all(root.join(name).join("bin")).unwrap();
+            std::fs::write(root.join(name).join("bin/python"), "").unwrap();
+        };
+        // A package that happens to have this name.
+        make("env");
+        assert_ne!(
+            python(settings(Language::Python, root)),
+            json!(root.join("env/bin/python"))
+        );
+        make("venv");
+        std::fs::write(root.join("venv/pyvenv.cfg"), "").unwrap();
+        assert_eq!(
+            python(settings(Language::Python, root)),
+            json!(root.join("venv/bin/python"))
+        );
+        assert_eq!(settings(Language::Rust, root), Value::Null);
     }
 
     #[test]

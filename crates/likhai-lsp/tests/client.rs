@@ -378,8 +378,20 @@ fn answers_what_servers_ask() {
     let cases = [
         (
             "workspace/configuration",
-            json!({ "items": [{ "section": "a" }, { "section": "b" }, {}] }),
-            json!([null, null, null]),
+            json!({ "items": [
+                { "section": "python" },
+                { "section": "python.pythonPath" },
+                { "section": "python.pythonPath.x" },
+                { "section": "other" },
+                {},
+            ] }),
+            json!([
+                { "pythonPath": "/venv/bin/python" },
+                "/venv/bin/python",
+                null,
+                null,
+                { "python": { "pythonPath": "/venv/bin/python" } },
+            ]),
         ),
         ("workspace/configuration", json!({ "items": [] }), json!([])),
         (

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_files::find::Index;
 use likhai_files::search::{self, Query};
+use likhai_lsp::show::{Problem, Severity};
 
 const ROW: Pixels = px(26.);
 const MOST_FILES: usize = 100;
@@ -39,6 +40,8 @@ pub enum Mode {
     File,
     Line,
     Project,
+    /// The errors and warnings of the language servers.
+    Problems,
 }
 
 pub enum PickerEvent {
@@ -52,7 +55,7 @@ pub enum PickerEvent {
 }
 
 #[derive(Debug, Clone)]
-struct Found {
+pub struct Found {
     path: PathBuf,
     title: SharedString,
     /// Letters of the title that matched, in bytes.
@@ -60,6 +63,8 @@ struct Found {
     detail: SharedString,
     line: Option<u32>,
     column: Option<u32>,
+    /// How bad it is, for a problem.
+    severity: Option<Severity>,
 }
 
 pub struct Picker {
@@ -67,6 +72,8 @@ pub struct Picker {
     index: Arc<Mutex<Index>>,
     root: PathBuf,
     input: Entity<InputState>,
+    /// Everything to choose from, when that isn't looked for.
+    problems: Vec<Found>,
     results: Vec<Found>,
     selected: usize,
     /// What the line under the results says.
@@ -107,6 +114,7 @@ impl Picker {
             Mode::File => "Open a file by name",
             Mode::Line => "Go to a line, or line:column",
             Mode::Project => "Search the project",
+            Mode::Problems => "Errors and warnings",
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -127,6 +135,7 @@ impl Picker {
             index,
             root,
             input,
+            problems: Vec::new(),
             results: Vec::new(),
             selected: 0,
             note: SharedString::default(),
@@ -151,6 +160,53 @@ impl Picker {
         self.mode
     }
 
+    /// A row for every error and warning, the errors first.
+    pub fn problems<'a>(
+        root: &Path,
+        problems: impl Iterator<Item = (&'a Path, &'a [Problem])>,
+    ) -> Vec<Found> {
+        let rows = problems.flat_map(|(path, problems)| {
+            let shown = path.strip_prefix(root).unwrap_or(path).to_owned();
+            let worth = |problem: &&Problem| {
+                matches!(problem.severity, Severity::Error | Severity::Warning)
+            };
+            let problems = problems.iter().filter(worth);
+            problems.map(move |problem| problem_row(&shown, problem))
+        });
+        let mut rows: Vec<_> = rows.collect();
+        // Stable, so the files and lines stay in order.
+        rows.sort_by_key(|row| row.severity);
+        rows
+    }
+
+    /// What there is to choose from in the list of problems.
+    pub fn set_problems(&mut self, problems: Vec<Found>, cx: &mut Context<Self>) {
+        self.problems = problems;
+        self.look(cx);
+    }
+
+    fn look_through_problems(&mut self, cx: &mut Context<Self>) {
+        let words = self.text(cx).to_lowercase();
+        let words: Vec<_> = words.split_whitespace().collect();
+        let fits = |row: &&Found| {
+            let text = format!("{} {}", row.title, row.detail).to_lowercase();
+            words.iter().all(|word| text.contains(word))
+        };
+        let found: Vec<_> = self.problems.iter().filter(fits).cloned().collect();
+        let errors = found
+            .iter()
+            .filter(|row| row.severity == Some(Severity::Error));
+        let errors = errors.count();
+        self.note = if self.problems.is_empty() {
+            "Nothing is wrong, as far as the open files tell".into()
+        } else {
+            let warnings = found.len() - errors;
+            let errors = plural(errors, "error", "errors");
+            format!("{errors}, {}", plural(warnings, "warning", "warnings")).into()
+        };
+        self.show(found, cx);
+    }
+
     /// The project's files are known now, or changed.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::File {
@@ -165,6 +221,7 @@ impl Picker {
             Mode::File => self.look_for_files(cx),
             Mode::Line => {}
             Mode::Project => self.search(cx),
+            Mode::Problems => self.look_through_problems(cx),
         }
     }
 
@@ -182,6 +239,7 @@ impl Picker {
                     detail: detail.into(),
                     line,
                     column,
+                    severity: None,
                 }
             });
             (found.collect::<Vec<_>>(), index.len())
@@ -331,9 +389,15 @@ impl Picker {
                 let hover = theme.list_hover;
                 row.hover(move |style| style.bg(hover))
             })
+            .children(found.severity.map(|severity| {
+                let error = severity == Severity::Error;
+                let color = if error { theme.danger } else { theme.warning };
+                div().size(px(6.)).flex_none().rounded_full().bg(color)
+            }))
             .child(
                 div()
                     .truncate()
+                    .when(self.mode == Mode::Problems, |title| title.flex_1())
                     .when(code, |title| {
                         title
                             .flex_1()
@@ -344,9 +408,13 @@ impl Picker {
             )
             .child(
                 div()
-                    .when(!code, Styled::flex_1)
-                    .when(code, |detail| detail.max_w(relative(0.4)).flex_none())
+                    .when(self.mode == Mode::File, Styled::flex_1)
+                    .when(self.mode != Mode::File, |detail| {
+                        detail.max_w(relative(0.4)).flex_none()
+                    })
                     .truncate()
+                    // The line number is at the end.
+                    .when(self.mode != Mode::File, Styled::text_ellipsis_start)
                     .text_color(theme.muted_foreground)
                     .child(found.detail.clone()),
             )
@@ -392,6 +460,21 @@ impl Picker {
     }
 }
 
+fn problem_row(path: &Path, problem: &Problem) -> Found {
+    let place = problem.range.start;
+    let title = problem.message.lines().next().unwrap_or_default();
+    let detail = format!("{}:{}", path.display(), place.line + 1);
+    Found {
+        path: path.to_owned(),
+        title: title.to_owned().into(),
+        bold: Vec::new(),
+        detail: detail.into(),
+        line: Some(place.line + 1),
+        column: Some(place.character + 1),
+        severity: Some(problem.severity),
+    }
+}
+
 fn lock(index: &Mutex<Index>) -> std::sync::MutexGuard<'_, Index> {
     index.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -414,6 +497,7 @@ fn lines(file: &search::FileHits) -> impl Iterator<Item = Found> {
             path: file.path.clone(),
             line: Some(number),
             column: u32::try_from(first.utf16.start + 1).ok(),
+            severity: None,
         }
     })
 }

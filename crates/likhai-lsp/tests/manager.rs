@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use common::{
     PATIENCE, fake_program, is_alive, log, logged, set_options, starts, wait_for, wait_until,
 };
-use likhai_lsp::{Event, Language, Manager, ManagerEvent, path_to_uri};
+use likhai_lsp::{Condition, Event, Language, Manager, ManagerEvent, path_to_uri};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -89,9 +89,12 @@ fn one_server_runs_from_the_first_open_file_to_the_last() {
     let setup = setup();
     let (a, b) = (setup.root.join("a.ts"), setup.root.join("b.tsx"));
     assert!(setup.manager.client(&a).is_none());
+    assert_eq!(setup.manager.condition(&a), None);
     setup.manager.open(&a, "one".into());
     setup.manager.open(&b, "two".into());
+    assert_eq!(setup.manager.condition(&a), Some(Condition::Starting));
     setup.wait_ready();
+    assert_eq!(setup.manager.condition(&a), Some(Condition::Ready));
     setup.manager.change(&a, "one!".into());
     setup.manager.change(&a, "one!!".into());
     setup.manager.save(&a);
@@ -216,6 +219,7 @@ fn gives_up_after_three_restarts() {
         }
     };
     assert_eq!(stops, 4);
+    assert_eq!(setup.manager.condition(&path), Some(Condition::GaveUp));
     let ManagerEvent::GaveUp {
         language,
         root,

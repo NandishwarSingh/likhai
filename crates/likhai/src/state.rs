@@ -89,6 +89,8 @@ pub struct Settings {
     pub light: bool,
     /// The projects that were opened, the last one first.
     pub projects: Vec<PathBuf>,
+    /// Language servers that likhai said once how to install.
+    pub told_missing: BTreeSet<String>,
 }
 
 /// `~/Library/Application Support/likhai`, or `$LIKHAI_STATE` for checks.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Root, ThemeMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use likhai::boss::Programs;
+use likhai::boss::{LanguageServers, Programs};
 use likhai::chat::{Chat, Mark};
 use likhai::transcript::{Row, Transcript};
 use likhai::workspace::{Folder, Workspace};
@@ -130,6 +130,12 @@ impl World {
         database
     }
 
+    /// Installs a language server that is a script.
+    pub fn language_server(&self, name: &str, script: &str) {
+        fs::create_dir_all(self.home.path().join("servers")).unwrap();
+        self.program(&format!("servers/{name}"), script);
+    }
+
     /// The commands that agentNet was asked to run.
     pub fn asked(&self) -> Vec<String> {
         let log = fs::read_to_string(self.at("agentnet.log")).unwrap_or_default();
@@ -153,6 +159,7 @@ impl World {
             agentnet: Some(self.home.path().join("agentNet")).filter(|path| path.exists()),
             agentnet_home: self.home.path().to_owned(),
             claude_config: self.home.path().join("config"),
+            language_servers: LanguageServers::In(self.home.path().join("servers")),
         }
     }
 

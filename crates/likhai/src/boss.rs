@@ -18,6 +18,17 @@ pub struct Programs {
     pub agentnet_home: PathBuf,
     /// Claude Code's own folder, with the conversations in it.
     pub claude_config: PathBuf,
+    pub language_servers: LanguageServers,
+}
+
+/// Where to look for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LanguageServers {
+    #[default]
+    Nowhere,
+    /// Like for every other program.
+    Installed,
+    In(PathBuf),
 }
 
 impl Programs {
@@ -32,6 +43,17 @@ impl Programs {
             agentnet: find_program("agentNet"),
             agentnet_home: folder("AGENTNET_HOME", ".agentnet"),
             claude_config: folder("CLAUDE_CONFIG_DIR", ".claude"),
+            language_servers: LanguageServers::Installed,
+        }
+    }
+
+    pub fn language_server(&self, name: &str) -> Option<PathBuf> {
+        match &self.language_servers {
+            LanguageServers::Nowhere => None,
+            LanguageServers::Installed => find_program(name),
+            LanguageServers::In(folder) => {
+                Some(folder.join(name)).filter(|program| program.is_file())
+            }
         }
     }
 

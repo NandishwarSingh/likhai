@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::TabBar;
@@ -11,7 +12,9 @@ use gpui_kit::*;
 use likhai_files::save;
 
 use crate::document::{Document, DocumentEvent};
-use crate::tabs;
+use crate::helper::Target;
+use crate::servers::Servers;
+use crate::{places, tabs};
 
 pub enum CodeEvent {
     /// Another file is in front, or none is left.
@@ -21,6 +24,7 @@ pub enum CodeEvent {
     Opened(PathBuf),
     Saved(PathBuf),
     Closed(PathBuf),
+    Say(SharedString),
 }
 
 struct Open {
@@ -30,6 +34,9 @@ struct Open {
     _events: Subscription,
     _editor: Subscription,
 }
+
+/// How many places there are to go back to.
+const MOST_PLACES: usize = 100;
 
 /// A place to go to once a file is open.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,6 +55,9 @@ pub struct CodePane {
     scroll: ScrollHandle,
     /// The file a chat changed, on its way.
     following: Option<Task<()>>,
+    servers: Entity<Servers>,
+    /// Where the jumps to a definition came from, the last one at the end.
+    trail: Vec<(PathBuf, Place)>,
     focus: FocusHandle,
 }
 
@@ -63,7 +73,7 @@ impl Focusable for CodePane {
 }
 
 impl CodePane {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: PathBuf, servers: Entity<Servers>, cx: &mut Context<Self>) -> Self {
         Self {
             root,
             open: Vec::new(),
@@ -71,6 +81,8 @@ impl CodePane {
             loading: Vec::new(),
             scroll: ScrollHandle::new(),
             following: None,
+            servers,
+            trail: Vec::new(),
             focus: cx.focus_handle(),
         }
     }
@@ -200,7 +212,7 @@ impl CodePane {
                     }
                     (None, Some(file)) => {
                         let document = cx.new(|cx| Document::open(path, file, window, cx));
-                        this.put_in_passing(document, cx)
+                        this.put_in_passing(document, window, cx)
                     }
                     // Gone again, or not text. Nobody asked for it.
                     (None, None) => return,
@@ -212,7 +224,61 @@ impl CodePane {
         }));
     }
 
-    fn put_in_passing(&mut self, document: Entity<Document>, cx: &mut Context<Self>) -> usize {
+    /// Goes where something is defined, and remembers where that was from.
+    fn jump(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.active() {
+            let document = document.read(cx);
+            let (line, column, _) = document.place(cx);
+            if let Some(path) = document.path() {
+                let place = Place {
+                    line: Some(line),
+                    column: Some(column),
+                };
+                self.trail.push((path.to_owned(), place));
+                let extra = self.trail.len().saturating_sub(MOST_PLACES);
+                self.trail.drain(..extra);
+            }
+        }
+        let Target {
+            path,
+            place,
+            encoding,
+        } = target;
+        let opening = self.open(path.clone(), Place::default(), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if !opening.await {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let Some(document) = this.find(&path, cx).cloned() else {
+                    return;
+                };
+                document.update(cx, |document, cx| {
+                    let editor = document.editor().read(cx);
+                    let at = places::from_server(editor.text(), place, encoding);
+                    let place = editor.text().offset_to_position(at);
+                    document.go_to(place.line + 1, place.character + 1, window, cx);
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Back to where the last jump came from.
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.trail.pop() {
+            Some((path, place)) => self.open(path, place, window, cx).detach(),
+            None => cx.emit(CodeEvent::Say("This is where you started".into())),
+        }
+    }
+
+    fn put_in_passing(
+        &mut self,
+        document: Entity<Document>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let before = self.open.iter().position(|open| open.passing);
         let spare = before.filter(|index| !self.open[*index].document.read(cx).has_changes());
         let index = match spare {
@@ -223,7 +289,7 @@ impl CodePane {
             None if self.open.is_empty() => 0,
             None => self.active + 1,
         };
-        self.insert(index, document, true, cx);
+        self.insert(index, document, true, window, cx);
         self.show(index, cx);
         cx.emit(CodeEvent::Changed);
         index
@@ -272,7 +338,7 @@ impl CodePane {
             }
             _ => self.active + 1,
         };
-        self.insert(index, document, false, cx);
+        self.insert(index, document, false, window, cx);
         self.switch(index, window, cx);
         cx.emit(CodeEvent::Changed);
         index
@@ -283,9 +349,12 @@ impl CodePane {
         index: usize,
         document: Entity<Document>,
         passing: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let events = cx.subscribe(&document, |_, document, event, cx| {
+        let servers = self.servers.clone();
+        document.update(cx, |document, cx| document.connect(servers, window, cx));
+        let events = cx.subscribe_in(&document, window, |this, document, event, window, cx| {
             match event {
                 DocumentEvent::Changed => {}
                 DocumentEvent::Moved => cx.emit(CodeEvent::Changed),
@@ -294,6 +363,8 @@ impl CodePane {
                         cx.emit(CodeEvent::Saved(path.to_owned()));
                     }
                 }
+                DocumentEvent::GoTo(target) => this.jump(target.clone(), window, cx),
+                DocumentEvent::Say(text) => cx.emit(CodeEvent::Say(text.clone())),
             }
             cx.notify();
         });
@@ -490,6 +561,7 @@ impl CodePane {
         let found = self.documents().position(|open| open == document);
         let Some(index) = found else { return };
         self.open.remove(index);
+        document.update(cx, Document::disconnect);
         if let Some(path) = document.read(cx).path() {
             cx.emit(CodeEvent::Closed(path.to_owned()));
         }
@@ -503,8 +575,13 @@ impl CodePane {
             return;
         };
         // Ones with changes stay, rather than asking about each in turn.
-        self.open
-            .retain(|open| open.document == keep || open.document.read(cx).has_changes());
+        self.open.retain(|open| {
+            let stays = open.document == keep || open.document.read(cx).has_changes();
+            if !stays {
+                open.document.update(cx, Document::disconnect);
+            }
+            stays
+        });
         let index = self.documents().position(|open| *open == keep);
         self.switch(index.unwrap_or(0), window, cx);
         cx.emit(CodeEvent::Changed);
@@ -517,7 +594,7 @@ impl CodePane {
     }
 
     /// Files under `from` were moved to `to`.
-    pub fn moved(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+    pub fn moved(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
         for open in &self.open {
             open.document.update(cx, |document, cx| {
                 let rest = document
@@ -526,7 +603,7 @@ impl CodePane {
                 if let Some(rest) = rest {
                     let whole = rest.as_os_str().is_empty();
                     let path = if whole { to.to_owned() } else { to.join(rest) };
-                    document.set_path(path, cx);
+                    document.set_path(path, window, cx);
                 }
             });
         }

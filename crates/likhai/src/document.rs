@@ -13,6 +13,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_files::save::{self, Format, Loaded, SaveError, Stamp};
 
+use crate::completions::PAGE;
+use crate::helper::{Helper, HelperEvent, Target};
+use crate::servers::Servers;
 use crate::{code, keymap, languages};
 
 pub enum DocumentEvent {
@@ -21,6 +24,9 @@ pub enum DocumentEvent {
     Saved,
     /// It was written for the first time or under a new name.
     Moved,
+    /// The place where something is defined.
+    GoTo(Target),
+    Say(SharedString),
 }
 
 /// How the file on disk compares with the one that was opened.
@@ -51,6 +57,9 @@ pub struct Document {
     saving: Option<async_channel::Receiver<()>>,
     /// Terminals that go on when this is closed.
     waiting: Vec<likhai_cli::Waiting>,
+    servers: Option<Entity<Servers>>,
+    /// Knows the language. Nothing for a file without one.
+    helper: Option<(Entity<Helper>, Subscription)>,
     _changes: Subscription,
 }
 
@@ -119,8 +128,67 @@ impl Document {
             show_cursor: false,
             saving: None,
             waiting: Vec::new(),
+            servers: None,
+            helper: None,
             _changes: changes,
         }
+    }
+
+    /// Has a language server read along, if there is one for this file.
+    pub fn connect(
+        &mut self,
+        servers: Entity<Servers>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.servers = Some(servers);
+        self.find_helper(window, cx);
+    }
+
+    /// The file is closed, whoever still looks at it.
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some((helper, _)) = self.helper.take() {
+            helper.update(cx, |helper, cx| helper.leave(cx));
+        }
+    }
+
+    fn find_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The old one goes first, because its server hears of that.
+        self.disconnect(cx);
+        let (Some(path), Some(servers)) = (&self.path, &self.servers) else {
+            return;
+        };
+        let helper = Helper::new(path, &self.editor, servers, window, cx);
+        self.helper = helper.map(|helper| {
+            let events = cx.subscribe(&helper, |_, _, event, cx| {
+                cx.emit(match event {
+                    HelperEvent::GoTo(target) => DocumentEvent::GoTo(target.clone()),
+                    HelperEvent::Say(text) => DocumentEvent::Say(text.clone()),
+                });
+            });
+            (helper, events)
+        });
+    }
+
+    pub fn helper(&self) -> Option<&Entity<Helper>> {
+        self.helper.as_ref().map(|(helper, _)| helper)
+    }
+
+    /// Goes to the next error or the one before, and says what it is.
+    pub fn step_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(helper) = self.helper().cloned() else {
+            return;
+        };
+        let Some(at) = helper.read(cx).next_problem(forward, cx) else {
+            cx.emit(DocumentEvent::Say("Nothing is wrong in this file".into()));
+            return;
+        };
+        self.editor
+            .update(cx, |editor, cx| editor.set_selected_range(at..at, cx));
+        self.show_cursor = true;
+        window.focus(&self.focus_handle(cx), cx);
+        helper.update(cx, Helper::show_problem);
+        cx.notify();
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -240,7 +308,7 @@ impl Document {
     }
 
     /// The file was renamed or moved in the tree.
-    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.name = name_of(Some(&path));
         let language = languages::of(&path);
         if language != self.language {
@@ -249,6 +317,7 @@ impl Document {
                 .update(cx, |editor, cx| editor.set_highlighter(language, cx));
         }
         self.path = Some(path);
+        self.find_helper(window, cx);
         cx.emit(DocumentEvent::Moved);
         cx.notify();
     }
@@ -268,7 +337,7 @@ impl Document {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         self.stamp = None;
-        self.set_path(path, cx);
+        self.set_path(path, window, cx);
         self.write(true, window, cx)
     }
 
@@ -325,6 +394,9 @@ impl Document {
                 self.saved = written;
                 self.disk = Disk::Same;
                 self.compare(cx);
+                if let Some(helper) = self.helper() {
+                    helper.read(cx).saved(cx);
+                }
                 cx.emit(DocumentEvent::Saved);
                 cx.notify();
                 return true;
@@ -413,8 +485,25 @@ impl Document {
         cx.notify();
     }
 
+    /// Gives a key to the list of completions or the snippet first. Gives true
+    /// when one of them took it.
+    fn helped(
+        &self,
+        cx: &mut Context<Self>,
+        key: impl FnOnce(&mut Helper, &mut Context<Helper>) -> bool,
+    ) -> bool {
+        let took = self
+            .helper()
+            .cloned()
+            .is_some_and(|helper| helper.update(cx, key));
+        if took {
+            cx.stop_propagation();
+        }
+        took
+    }
+
     fn enter(&mut self, action: &input::Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if action.secondary {
+        if action.secondary || self.helped(cx, |helper, cx| helper.enter(window, cx)) {
             return;
         }
         let done = self
@@ -529,17 +618,43 @@ impl Render for Document {
                 })))+
             };
         }
+        /// These move through the list of completions while there is one.
+        macro_rules! steps {
+            ($element:expr, $($action:ident: $rows:expr),+) => {
+                $element$(.capture_action(cx.listener(|this, _: &input::$action, _, cx| {
+                    this.helped(cx, |helper, cx| helper.step($rows, cx));
+                })))+
+            };
+        }
         let element = v_flex()
             .size_full()
             .capture_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::cut_line))
             .on_action(cx.listener(Self::toggle_mark))
-            .capture_action(cx.listener(|this, _: &input::Escape, _, cx| this.end_mark(cx)))
+            .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
+                if !this.helped(cx, Helper::escape) {
+                    this.end_mark(cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
+                this.helped(cx, |helper, cx| helper.tab(window, cx));
+            }))
+            .capture_action(cx.listener(|this, _: &input::OutdentInline, _, cx| {
+                this.helped(cx, Helper::back_tab);
+            }))
+            .capture_action(cx.listener(|this, _: &input::ShowCompletions, _, cx| {
+                this.helped(cx, |helper, cx| {
+                    helper.complete_here(cx);
+                    true
+                });
+            }))
             .capture_action(cx.listener(|this, _: &input::Copy, _, cx| this.end_mark(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_mark(cx)),
             );
+        let element =
+            steps!(element, MoveUp: -1, MoveDown: 1, MovePageUp: -PAGE, MovePageDown: PAGE);
         moves!(
             element,
             MoveUp,
@@ -565,5 +680,6 @@ impl Render for Document {
                     .appearance(false),
             ),
         )
+        .children(self.helper().cloned())
     }
 }

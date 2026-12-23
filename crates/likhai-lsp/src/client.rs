@@ -61,6 +61,9 @@ pub struct ServerSpec {
     /// Added to likhai's own environment.
     pub env: Vec<(String, String)>,
     pub initialization_options: Option<Value>,
+    /// What the server gets when it asks for its settings, with their sections nested:
+    /// `python.pythonPath` is a field in `python`.
+    pub settings: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +169,7 @@ impl Client {
         let inner = Arc::new(Inner {
             name: spec.name,
             root,
+            settings: spec.settings,
             pid: child.id() as i32,
             next_id: AtomicI32::new(1),
             outgoing,
@@ -174,6 +178,7 @@ impl Client {
                 exited: false,
                 timeout: REQUEST_TIMEOUT,
                 encoding: Encoding::default(),
+                abilities: None,
                 pending: HashMap::new(),
             }),
             changed: Condvar::new(),
@@ -266,6 +271,11 @@ impl Client {
         self.inner.lock().encoding
     }
 
+    /// What the server can do. `None` until it is [ready](Event::Ready).
+    pub fn abilities(&self) -> Option<Arc<ServerCapabilities>> {
+        self.inner.lock().abilities.clone()
+    }
+
     /// How long later requests may take. It is 10 seconds to begin with.
     pub fn set_request_timeout(&self, timeout: Duration) {
         self.inner.lock().timeout = timeout;
@@ -299,6 +309,7 @@ impl Drop for Client {
 struct Inner {
     name: String,
     root: PathBuf,
+    settings: Value,
     /// Also the id of its process group.
     pid: i32,
     next_id: AtomicI32,
@@ -315,6 +326,7 @@ struct State {
     exited: bool,
     timeout: Duration,
     encoding: Encoding,
+    abilities: Option<Arc<ServerCapabilities>>,
     pending: HashMap<i32, Pending>,
 }
 
@@ -484,7 +496,10 @@ impl Inner {
                     // It has been told to shut down in the meantime.
                     Ok(_) if inner.lock().phase != Phase::Running => {}
                     Ok(capabilities) => {
-                        inner.lock().encoding = Encoding::picked_by(&capabilities);
+                        let mut state = inner.lock();
+                        state.encoding = Encoding::picked_by(&capabilities);
+                        state.abilities = Some(Arc::new(capabilities.clone()));
+                        drop(state);
                         inner.notify(notification::Initialized::METHOD, Urgency::Now, || {
                             Ok(json!({}))
                         });
@@ -519,8 +534,8 @@ impl Inner {
     fn handle_request(&self, id: Value, method: &str, params: &Value) {
         let result = match method {
             request::WorkspaceConfiguration::METHOD => {
-                let count = params["items"].as_array().map_or(0, Vec::len);
-                Ok(Value::Array(vec![Value::Null; count]))
+                let items = params["items"].as_array().into_iter().flatten();
+                Ok(items.map(|item| section(&self.settings, item)).collect())
             }
             request::WorkDoneProgressCreate::METHOD
             | request::RegisterCapability::METHOD
@@ -866,6 +881,14 @@ fn progress_event(
         percentage,
         done,
     })
+}
+
+/// The part of the settings that an item of `workspace/configuration` asks for.
+fn section(settings: &Value, item: &Value) -> Value {
+    let name = item["section"].as_str().unwrap_or_default();
+    let mut parts = name.split('.').filter(|part| !part.is_empty());
+    let found = parts.try_fold(settings, |settings, part| settings.get(part));
+    found.cloned().unwrap_or_default()
 }
 
 fn workspace_folders(root: &Path) -> Option<Vec<WorkspaceFolder>> {

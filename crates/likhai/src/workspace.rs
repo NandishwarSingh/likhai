@@ -22,6 +22,8 @@ use likhai_cli::Waiting;
 use likhai_files::find::Index;
 use likhai_files::tree::Tree;
 use likhai_files::watch::{self, Watcher};
+use likhai_lsp::Language;
+use likhai_lsp::show::Severity;
 use likhai_review::{Recorder, Touched};
 
 use crate::agent_view::{AgentView, AgentViewEvent};
@@ -35,13 +37,14 @@ use crate::chats::{Chats, ChatsEvent, heading};
 use crate::code_pane::{CodeEvent, CodePane, Place};
 use crate::files::{self, Files, FilesEvent};
 use crate::keymap::{
-    self, Back, CloseTab, FindNext, FindPrevious, GoToLine, Narrower, New, NextTab, OpenByName,
-    PreviousTab, Save, SaveAs, SearchProject, SendToChat, Shorter, ShowKeys, ShowPosition,
-    SwitchPane, Taller, ToggleAgents, ToggleChanges, ToggleChat, ToggleFiles, ToggleTerminal,
-    Wider,
+    self, Back, CloseTab, FindNext, FindPrevious, GoBack, GoToLine, Narrower, New, NextProblem,
+    NextTab, OpenByName, PreviousProblem, PreviousTab, Save, SaveAs, SearchProject, SendToChat,
+    Shorter, ShowKeys, ShowPosition, ShowProblems, SwitchPane, Taller, ToggleAgents, ToggleChanges,
+    ToggleChat, ToggleFiles, ToggleTerminal, Wider,
 };
 use crate::message::{Attached, Code};
 use crate::picker::{Mode, Picker, PickerEvent};
+use crate::servers::{self, Missing, Servers, ServersEvent, Status};
 use crate::state::{self, Project, Settings};
 use crate::task_view::{TaskView, TaskViewEvent};
 use crate::tasks_view::{ShowTask, TasksView};
@@ -96,6 +99,7 @@ pub struct Workspace {
     last_task: Option<i64>,
     files: Entity<Files>,
     code: Entity<CodePane>,
+    servers: Entity<Servers>,
     /// What the chats changed, for all of them.
     recorder: Arc<Recorder>,
     /// The changes of a chat, in the place of the code while `reviewing`.
@@ -205,6 +209,7 @@ impl Workspace {
             copies(state).join(next_copy()),
             is_wide(&root),
         ));
+        let servers = cx.new(|cx| Servers::new(root.clone(), &programs, cx));
         let setting = Rc::new(Setting {
             root: root.clone(),
             state: state.to_owned(),
@@ -214,7 +219,7 @@ impl Workspace {
         let (saved, active) = (&project.chats, project.active_chat);
         let chats = cx.new(|cx| Chats::new(setting, saved, active, window, cx));
         let files = cx.new(|cx| Files::new(tree, project.open_folders.clone(), cx));
-        let code = cx.new(|cx| CodePane::new(root.clone(), cx));
+        let code = cx.new(|cx| CodePane::new(root.clone(), servers.clone(), cx));
         let terminals = cx.new(|cx| Terminals::new(root.clone(), cx));
         let index = Arc::new(Mutex::new(index));
 
@@ -243,6 +248,8 @@ impl Workspace {
             cx.subscribe_in(&agents, window, Self::on_agents),
             cx.subscribe_in(&files, window, Self::on_files),
             cx.subscribe_in(&code, window, Self::on_code),
+            cx.subscribe_in(&servers, window, Self::on_servers),
+            cx.observe(&servers, |_, _, cx| cx.notify()),
             cx.subscribe_in(&terminals, window, Self::on_terminals),
             cx.observe(&code, |_, _, cx| cx.notify()),
             cx.observe(&files, |this, _, cx| this.remember(cx)),
@@ -266,6 +273,7 @@ impl Workspace {
             last_task: None,
             files,
             code,
+            servers,
             recorder,
             review: None,
             reviewing: false,
@@ -353,6 +361,10 @@ impl Workspace {
 
     pub fn code(&self) -> &Entity<CodePane> {
         &self.code
+    }
+
+    pub fn servers(&self) -> &Entity<Servers> {
+        &self.servers
     }
 
     pub fn chats(&self) -> &Entity<Chats> {
@@ -465,7 +477,8 @@ impl Workspace {
                     .detach();
             }
             FilesEvent::Moved(from, to) => {
-                self.code.update(cx, |code, cx| code.moved(from, to, cx));
+                self.code
+                    .update(cx, |code, cx| code.moved(from, to, window, cx));
             }
         }
     }
@@ -503,11 +516,129 @@ impl Workspace {
                     .spawn(async move { recorder.saved(&path) })
                     .detach();
             }
+            CodeEvent::Say(text) => return self.say(text.clone(), cx),
             CodeEvent::Changed | CodeEvent::Opened(_) | CodeEvent::Closed(_) => {}
         }
         self.note = None;
         self.remember(cx);
         cx.notify();
+    }
+
+    fn on_servers(
+        &mut self,
+        servers: &Entity<Servers>,
+        event: &ServersEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ServersEvent::Problems(_) => {
+                if let Some((picker, _)) = &self.picker
+                    && picker.read(cx).mode() == Mode::Problems
+                {
+                    let rows = Picker::problems(&self.root, servers.read(cx).all());
+                    picker.update(cx, |picker, cx| picker.set_problems(rows, cx));
+                }
+            }
+            ServersEvent::Missing(language, missing) => {
+                let mut told = true;
+                // Once and never again, on any day and in any project. The
+                // bottom line still says it.
+                _ = Settings::update(&self.state, |settings| {
+                    told = !settings.told_missing.insert(missing.program.to_owned());
+                });
+                if !told {
+                    self.show_missing(*language, *missing, window, cx);
+                }
+            }
+            ServersEvent::Failed(text) => {
+                window.push_notification(Notification::warning(text.clone()), cx);
+            }
+        }
+    }
+
+    /// Says how to get completion and errors for a language.
+    fn show_missing(
+        &self,
+        language: Language,
+        missing: Missing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        struct Missed;
+        let workspace = cx.entity().downgrade();
+        let name = servers::name(language);
+        let message = format!(
+            "{name} has no completion and no errors yet, because {} isn't installed.",
+            missing.program
+        );
+        let note = Notification::new()
+            .id1::<Missed>(missing.program)
+            .autohide(false)
+            .title(format!("Install the {name} server"))
+            .content(move |_, _, cx| {
+                let workspace = workspace.clone();
+                v_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(message.clone())
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .bg(cx.theme().secondary)
+                            .rounded(cx.theme().radius)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .child(missing.install),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("copy")
+                                    .small()
+                                    .label("Copy the command")
+                                    .on_click(move |_, _, cx| {
+                                        let text = missing.install.to_owned();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }),
+                            )
+                            .child(
+                                Button::new("run")
+                                    .small()
+                                    .ghost()
+                                    .label("Run it in a terminal")
+                                    .on_click(cx.listener(move |note, _, window, cx| {
+                                        _ = workspace.update(cx, |this, cx| {
+                                            this.install(missing, window, cx);
+                                        });
+                                        note.dismiss(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            });
+        window.push_notification(note, cx);
+    }
+
+    fn install(&mut self, missing: Missing, window: &mut Window, cx: &mut Context<Self>) {
+        let command = missing.install.split(' ').map(Into::into).collect();
+        self.run_in_terminal(command, window, cx);
+        self.servers
+            .update(cx, |servers, cx| servers.expect(missing, cx));
+    }
+
+    fn show_problems(&mut self, _: &ShowProblems, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_picker(Mode::Problems, window, cx);
+    }
+
+    fn step_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.code.read(cx).active().cloned() {
+            document.update(cx, |document, cx| {
+                document.step_problem(forward, window, cx);
+            });
+        }
     }
 
     fn on_chats(
@@ -1214,12 +1345,12 @@ impl Workspace {
         }
         let text = match mode {
             Mode::Project => self.selected_text(cx).unwrap_or(self.searched.clone()),
-            Mode::File | Mode::Line => SharedString::default(),
+            Mode::File | Mode::Line | Mode::Problems => SharedString::default(),
         };
         if self.picker.is_none() {
             self.before_picker = window.focused(cx);
         }
-        if !self.scanned && mode != Mode::Line {
+        if !self.scanned && matches!(mode, Mode::File | Mode::Project) {
             self.scan(cx);
         }
         let index = self.index.clone();
@@ -1249,6 +1380,10 @@ impl Workspace {
                 }
             }
         });
+        if mode == Mode::Problems {
+            let rows = Picker::problems(&self.root, self.servers.read(cx).all());
+            picker.update(cx, |picker, cx| picker.set_problems(rows, cx));
+        }
         self.picker = Some((picker, events));
         cx.notify();
     }
@@ -1530,8 +1665,7 @@ impl Workspace {
     }
 
     fn draw_status(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let muted = cx.theme().muted_foreground;
         let hints = keymap::short_hints(match self.at(window, cx) {
             At::Chat => keymap::Place::Chat,
             At::Code => keymap::Place::Code,
@@ -1544,6 +1678,24 @@ impl Workspace {
         let code = self.code.read(cx);
         let document = code.active().filter(|_| !self.reviewing);
         let document = document.map(|document| document.read(cx));
+        let servers = self.servers.read(cx);
+        let status = document.and_then(|document| servers.status(document.path()?));
+        // What is wrong where the cursor is goes before the keys.
+        let wrong = document
+            .filter(|_| self.at(window, cx) == At::Code)
+            .and_then(|document| document.helper()?.read(cx).problem_here(cx))
+            .map(|problem| {
+                let line = problem.message.lines().next().unwrap_or_default();
+                (problem.severity, line.to_owned())
+            });
+        let place = document.map(|document| {
+            let place = document.place(cx);
+            (place, document.is_marking(), document.language())
+        });
+        let count = servers.count();
+        let count = Self::draw_count(count, cx);
+        let status = status.map(|status| Self::draw_server(status, cx));
+        let theme = cx.theme();
         h_flex()
             .h(px(26.))
             .flex_none()
@@ -1557,21 +1709,32 @@ impl Workspace {
             .child(h_flex().flex_1().min_w_0().overflow_hidden().gap_4().map(
                 |line| match &self.note {
                     Some(note) => line.text_color(theme.foreground).child(note.clone()),
-                    None => line.children(hints.iter().map(|(key, label)| {
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .child(div().text_color(theme.foreground).child(*key))
-                            .child(*label)
-                    })),
+                    None => match wrong {
+                        Some((severity, text)) => {
+                            let error = severity == Severity::Error;
+                            let color = if error { theme.danger } else { theme.warning };
+                            line.gap_2()
+                                .text_color(theme.foreground)
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                                .child(div().truncate().child(text))
+                        }
+                        None => line.children(hints.iter().map(|(key, label)| {
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(div().text_color(theme.foreground).child(*key))
+                                .child(*label)
+                        })),
+                    },
                 },
             ))
-            .children(document.map(|document| {
-                let (line, column, selected) = document.place(cx);
+            .children(count)
+            .children(status)
+            .children(place.map(|((line, column, selected), marking, language)| {
                 h_flex()
                     .flex_none()
                     .gap_4()
-                    .when(document.is_marking(), |line| line.child("Mark set"))
+                    .when(marking, |line| line.child("Mark set"))
                     .when(selected > 0, |line| {
                         line.child(format!("{selected} selected"))
                     })
@@ -1584,8 +1747,56 @@ impl Workspace {
                                 this.go_to_line(&GoToLine, window, cx);
                             })),
                     )
-                    .child(document.language())
+                    .child(language)
             }))
+    }
+
+    /// How many errors and warnings there are. A click lists them.
+    fn draw_count(
+        (errors, warnings): (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme();
+        let count = |number: usize, color: Hsla| {
+            (number > 0).then(|| {
+                h_flex()
+                    .gap_1()
+                    .child(div().size(px(6.)).rounded_full().bg(color))
+                    .child(number.to_string())
+            })
+        };
+        let counts = [count(errors, theme.danger), count(warnings, theme.warning)];
+        (errors + warnings > 0).then(|| {
+            h_flex()
+                .id("problems")
+                .flex_none()
+                .gap_2()
+                .cursor_pointer()
+                .children(counts.into_iter().flatten())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_problems(&ShowProblems, window, cx);
+                }))
+        })
+    }
+
+    /// What the language server of the file in front is doing.
+    fn draw_server(status: Status, cx: &mut Context<Self>) -> AnyElement {
+        let line = div().id("server").flex_none();
+        match status {
+            Status::Working(text) => line.child(text).into_any_element(),
+            Status::Failed(text) => line
+                .max_w(px(300.))
+                .truncate()
+                .child(text)
+                .into_any_element(),
+            Status::Missing(language, missing) => line
+                .cursor_pointer()
+                .child(format!("No {} server", servers::name(language)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show_missing(language, missing, window, cx);
+                }))
+                .into_any_element(),
+        }
     }
 
     fn draw_keys(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1877,6 +2088,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_by_name))
             .on_action(cx.listener(Self::go_to_line))
             .on_action(cx.listener(Self::search_project))
+            .on_action(cx.listener(Self::show_problems))
+            .on_action(cx.listener(|this, _: &NextProblem, window, cx| {
+                this.step_problem(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousProblem, window, cx| {
+                this.step_problem(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| {
+                this.code.update(cx, |code, cx| code.go_back(window, cx));
+            }))
             .on_action(cx.listener(Self::show_keys))
             .child(quiet(self.draw_title(cx)))
             .child(div().flex_1().min_h_0().child(panes))
