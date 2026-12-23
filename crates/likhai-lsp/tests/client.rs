@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use common::{
     PATIENCE, fake_spec, is_alive, log, logged, set_options, starts, wait_for, wait_until,
 };
+use likhai_lsp::edits::Encoding;
 use likhai_lsp::{Client, Event, Level, RequestError, RequestId, ServerSpec, path_to_uri};
 use lsp_types::notification::Notification;
 use lsp_types::request::Request;
@@ -178,15 +179,41 @@ fn initialize_says_what_likhai_can_do() {
     let capabilities = &params["capabilities"];
     let document = &capabilities["textDocument"];
     let item = &document["completion"]["completionItem"];
-    assert_eq!(item["snippetSupport"], false);
+    assert_eq!(item["snippetSupport"], true);
     assert_eq!(item["insertReplaceSupport"], true);
+    assert_eq!(item["labelDetailsSupport"], true);
+    assert_eq!(
+        item["resolveSupport"]["properties"],
+        json!(["documentation", "detail", "additionalTextEdits"])
+    );
+    assert_eq!(
+        document["completion"]["completionList"]["itemDefaults"],
+        json!(["commitCharacters", "editRange", "insertTextFormat", "data"])
+    );
+    assert_eq!(
+        document["publishDiagnostics"]["tagSupport"]["valueSet"],
+        json!([1, 2])
+    );
     assert_eq!(document["hover"]["contentFormat"][0], "markdown");
     assert_eq!(document["definition"]["linkSupport"], true);
     assert!(document["publishDiagnostics"].is_object());
     assert_eq!(
         capabilities["general"]["positionEncodings"],
-        json!(["utf-16"])
+        json!(["utf-8", "utf-16"])
     );
+}
+
+#[test]
+fn keeps_the_encoding_the_server_picked() {
+    for (picked, expected) in [
+        (Value::Null, Encoding::Utf16),
+        (json!("utf-16"), Encoding::Utf16),
+        (json!("utf-8"), Encoding::Utf8),
+    ] {
+        let setup = setup_with(&json!({ "encoding": picked }));
+        setup.wait_ready();
+        assert_eq!(setup.client.encoding(), expected);
+    }
 }
 
 #[test]

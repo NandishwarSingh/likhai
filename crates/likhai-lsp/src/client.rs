@@ -22,15 +22,20 @@ use lsp_types::notification::{self, Notification};
 use lsp_types::request::{self, Request};
 use lsp_types::{
     ApplyWorkspaceEditResponse, ClientCapabilities, ClientInfo, CompletionClientCapabilities,
-    CompletionItemCapability, GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
-    InitializeParams, InitializeResult, LogMessageParams, MarkupKind, MessageType, NumberOrString,
-    PositionEncodingKind, ProgressParams, ProgressParamsValue,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ServerCapabilities,
-    ShowMessageParams, TextDocumentClientCapabilities, TextDocumentSyncClientCapabilities,
-    WindowClientCapabilities, WorkDoneProgress, WorkspaceClientCapabilities, WorkspaceFolder,
+    CompletionItemCapability, CompletionItemCapabilityResolveSupport, CompletionItemTag,
+    CompletionListCapability, DiagnosticTag, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, InsertTextMode,
+    InsertTextModeSupport, LogMessageParams, MarkupKind, MessageType, NumberOrString,
+    ParameterInformationSettings, PositionEncodingKind, ProgressParams, ProgressParamsValue,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ResourceOperationKind,
+    ServerCapabilities, ShowMessageParams, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
+    TextDocumentSyncClientCapabilities, WindowClientCapabilities, WorkDoneProgress,
+    WorkspaceClientCapabilities, WorkspaceEditClientCapabilities, WorkspaceFolder,
 };
 use serde_json::{Value, json};
 
+use crate::edits::Encoding;
 use crate::transport::{Message, ResponseError, TransportError, read_message, write_message};
 use crate::uri::path_to_uri;
 
@@ -168,6 +173,7 @@ impl Client {
                 phase: Phase::Running,
                 exited: false,
                 timeout: REQUEST_TIMEOUT,
+                encoding: Encoding::default(),
                 pending: HashMap::new(),
             }),
             changed: Condvar::new(),
@@ -254,6 +260,12 @@ impl Client {
         });
     }
 
+    /// What the columns of every position are counted in, in both directions. Only right once
+    /// the server is [ready](Event::Ready), so don't ask before there is an answer to read.
+    pub fn encoding(&self) -> Encoding {
+        self.inner.lock().encoding
+    }
+
     /// How long later requests may take. It is 10 seconds to begin with.
     pub fn set_request_timeout(&self, timeout: Duration) {
         self.inner.lock().timeout = timeout;
@@ -302,6 +314,7 @@ struct State {
     /// The process is gone and its id no longer belongs to it.
     exited: bool,
     timeout: Duration,
+    encoding: Encoding,
     pending: HashMap<i32, Pending>,
 }
 
@@ -471,6 +484,7 @@ impl Inner {
                     // It has been told to shut down in the meantime.
                     Ok(_) if inner.lock().phase != Phase::Running => {}
                     Ok(capabilities) => {
+                        inner.lock().encoding = Encoding::picked_by(&capabilities);
                         inner.notify(notification::Initialized::METHOD, Urgency::Now, || {
                             Ok(json!({}))
                         });
@@ -880,10 +894,20 @@ fn initialize_params(spec: &ServerSpec, root: &Path) -> anyhow::Result<Initializ
 }
 
 fn capabilities() -> ClientCapabilities {
+    let strings = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
     let markup = || Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]);
     ClientCapabilities {
         workspace: Some(WorkspaceClientCapabilities {
             apply_edit: Some(false),
+            workspace_edit: Some(WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                resource_operations: Some(vec![
+                    ResourceOperationKind::Create,
+                    ResourceOperationKind::Rename,
+                    ResourceOperationKind::Delete,
+                ]),
+                ..Default::default()
+            }),
             workspace_folders: Some(true),
             configuration: Some(true),
             ..Default::default()
@@ -895,16 +919,48 @@ fn capabilities() -> ClientCapabilities {
             }),
             completion: Some(CompletionClientCapabilities {
                 completion_item: Some(CompletionItemCapability {
-                    snippet_support: Some(false),
+                    snippet_support: Some(true),
                     insert_replace_support: Some(true),
+                    label_details_support: Some(true),
+                    commit_characters_support: Some(true),
+                    preselect_support: Some(true),
+                    deprecated_support: Some(true),
+                    tag_support: Some(TagSupport {
+                        value_set: vec![CompletionItemTag::DEPRECATED],
+                    }),
+                    insert_text_mode_support: Some(InsertTextModeSupport {
+                        value_set: vec![InsertTextMode::AS_IS, InsertTextMode::ADJUST_INDENTATION],
+                    }),
+                    // Servers may leave these out of the list and send them for one item.
+                    resolve_support: Some(CompletionItemCapabilityResolveSupport {
+                        properties: strings(&["documentation", "detail", "additionalTextEdits"]),
+                    }),
                     documentation_format: markup(),
-                    ..Default::default()
                 }),
                 context_support: Some(true),
+                insert_text_mode: Some(InsertTextMode::ADJUST_INDENTATION),
+                completion_list: Some(CompletionListCapability {
+                    item_defaults: Some(strings(&[
+                        "commitCharacters",
+                        "editRange",
+                        "insertTextFormat",
+                        "data",
+                    ])),
+                }),
                 ..Default::default()
             }),
             hover: Some(HoverClientCapabilities {
                 content_format: markup(),
+                ..Default::default()
+            }),
+            signature_help: Some(SignatureHelpClientCapabilities {
+                signature_information: Some(SignatureInformationSettings {
+                    documentation_format: markup(),
+                    parameter_information: Some(ParameterInformationSettings {
+                        label_offset_support: Some(true),
+                    }),
+                    active_parameter_support: Some(true),
+                }),
                 ..Default::default()
             }),
             definition: Some(GotoCapability {
@@ -914,6 +970,10 @@ fn capabilities() -> ClientCapabilities {
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                 related_information: Some(true),
                 version_support: Some(true),
+                code_description_support: Some(true),
+                tag_support: Some(TagSupport {
+                    value_set: vec![DiagnosticTag::UNNECESSARY, DiagnosticTag::DEPRECATED],
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -923,7 +983,11 @@ fn capabilities() -> ClientCapabilities {
             ..Default::default()
         }),
         general: Some(GeneralClientCapabilities {
-            position_encodings: Some(vec![PositionEncodingKind::UTF16]),
+            // The first is what the editor counts in, and the second what every server knows.
+            position_encodings: Some(vec![
+                PositionEncodingKind::UTF8,
+                PositionEncodingKind::UTF16,
+            ]),
             ..Default::default()
         }),
         ..Default::default()

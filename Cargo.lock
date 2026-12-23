@@ -4237,6 +4237,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "lsp-types",
+ "nucleo-matcher",
  "serde",
  "serde_json",
  "tempfile",

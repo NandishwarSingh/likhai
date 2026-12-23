@@ -136,6 +136,8 @@ struct Server {
     held: Vec<(Value, Value)>,
     /// Requests that wait for the client to answer the server's own, by its id.
     asked: HashMap<String, Value>,
+    /// What it says it counts columns in.
+    encoding: Value,
 }
 
 fn serve() {
@@ -151,6 +153,7 @@ fn serve() {
         output: OpenOptions::new().write(true).open("/dev/fd/3").unwrap(),
         held: Vec::new(),
         asked: HashMap::new(),
+        encoding: options["encoding"].clone(),
     };
     server.note(&json!({ "start": process::id() }));
 
@@ -259,7 +262,10 @@ impl Server {
     fn answer(&mut self, id: Value, method: &str, params: Value) {
         match method {
             "initialize" => {
-                let result = json!({ "capabilities": { "hoverProvider": true } });
+                let result = json!({ "capabilities": {
+                    "hoverProvider": true,
+                    "positionEncoding": self.encoding,
+                } });
                 self.reply(id, result);
             }
             "shutdown" => self.reply(id, Value::Null),
