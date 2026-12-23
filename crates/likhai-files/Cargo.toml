@@ -3,6 +3,7 @@ name = "likhai-files"
 description = "File tree, watching, quick open, project search and safe saving"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false

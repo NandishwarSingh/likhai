@@ -1,6 +1,8 @@
 //! One open file: its editor, whether it has changes, and saving it.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,10 +15,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_files::save::{self, Format, Loaded, SaveError, Stamp};
 
+use crate::command_line::{CommandLine, Run};
 use crate::completions::PAGE;
 use crate::helper::{Helper, HelperEvent, Target};
 use crate::servers::Servers;
-use crate::{code, keymap, languages};
+use crate::{code, keymap, languages, scope};
+
+/// How long finding the piece of code at the cursor may take. Longer than
+/// that, and it goes by the empty lines.
+const PATIENT: Duration = Duration::from_millis(100);
 
 pub enum DocumentEvent {
     /// Its name, or whether it has unsaved changes.
@@ -27,6 +34,8 @@ pub enum DocumentEvent {
     /// The place where something is defined.
     GoTo(Target),
     Say(SharedString),
+    /// A # command that was typed in it.
+    Run(Run),
 }
 
 /// How the file on disk compares with the one that was opened.
@@ -60,7 +69,9 @@ pub struct Document {
     servers: Option<Entity<Servers>>,
     /// Knows the language. Nothing for a file without one.
     helper: Option<(Entity<Helper>, Subscription)>,
+    command_line: Entity<CommandLine>,
     _changes: Subscription,
+    _commands: Subscription,
 }
 
 impl EventEmitter<DocumentEvent> for Document {}
@@ -114,6 +125,10 @@ impl Document {
                 this.compare(cx);
             }
         });
+        let command_line = cx.new(|cx| CommandLine::new(&editor, language, cx));
+        let commands = cx.subscribe(&command_line, |_, _, run: &Run, cx| {
+            cx.emit(DocumentEvent::Run(run.clone()));
+        });
         Self {
             name: name_of(path.as_deref()),
             path,
@@ -130,7 +145,9 @@ impl Document {
             waiting: Vec::new(),
             servers: None,
             helper: None,
+            command_line,
             _changes: changes,
+            _commands: commands,
         }
     }
 
@@ -307,6 +324,20 @@ impl Document {
         Some((text.slice(lines).to_string(), number(first), number(last)))
     }
 
+    pub fn command_line(&self) -> &Entity<CommandLine> {
+        &self.command_line
+    }
+
+    /// The rows that are selected, or those of the piece of code at the cursor.
+    pub fn rows_here(&self, cx: &App) -> Option<Range<usize>> {
+        if let Some((_, first, last)) = self.selected_lines(cx) {
+            return Some(first as usize - 1..last as usize);
+        }
+        let editor = self.editor.read(cx);
+        let row = editor.text().offset_to_point(editor.cursor()).row;
+        scope::find(editor.text(), self.language, row, 0, PATIENT).rows
+    }
+
     /// The file was renamed or moved in the tree.
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.name = name_of(Some(&path));
@@ -315,6 +346,8 @@ impl Document {
             self.language = language;
             self.editor
                 .update(cx, |editor, cx| editor.set_highlighter(language, cx));
+            self.command_line
+                .update(cx, |line, cx| line.set_language(language, cx));
         }
         self.path = Some(path);
         self.find_helper(window, cx);
@@ -485,17 +518,19 @@ impl Document {
         cx.notify();
     }
 
-    /// Gives a key to the list of completions or the snippet first. Gives true
-    /// when one of them took it.
+    /// Gives a key to the menu of commands first, then to the list of
+    /// completions or the snippet. Gives true when one of them took it.
     fn helped(
         &self,
         cx: &mut Context<Self>,
+        command: impl FnOnce(&mut CommandLine, &mut Context<CommandLine>) -> bool,
         key: impl FnOnce(&mut Helper, &mut Context<Helper>) -> bool,
     ) -> bool {
-        let took = self
-            .helper()
-            .cloned()
-            .is_some_and(|helper| helper.update(cx, key));
+        let took = self.command_line.update(cx, command)
+            || self
+                .helper()
+                .cloned()
+                .is_some_and(|helper| helper.update(cx, key));
         if took {
             cx.stop_propagation();
         }
@@ -503,7 +538,16 @@ impl Document {
     }
 
     fn enter(&mut self, action: &input::Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if action.secondary || self.helped(cx, |helper, cx| helper.enter(window, cx)) {
+        // Both need the window, one after the other.
+        let command = self.command_line.clone();
+        let ran = !action.secondary && command.update(cx, |line, cx| line.enter(window, cx));
+        if ran {
+            cx.stop_propagation();
+        }
+        if ran
+            || action.secondary
+            || self.helped(cx, |_, _| false, |helper, cx| helper.enter(window, cx))
+        {
             return;
         }
         let done = self
@@ -610,6 +654,10 @@ impl Render for Document {
             // A new editor has to be laid out before it knows its lines.
             cx.on_next_frame(window, |this, _, cx| this.scroll_to_cursor(cx));
         }
+        let editor = self.editor.clone();
+        // One menu at the cursor is enough.
+        let commands = !self.command_line.read(cx).names().is_empty();
+        let helper = self.helper().filter(|_| !commands).cloned();
         /// Every key that moves the cursor goes through `moving` first.
         macro_rules! moves {
             ($element:expr, $($action:ident),+) => {
@@ -622,7 +670,11 @@ impl Render for Document {
         macro_rules! steps {
             ($element:expr, $($action:ident: $rows:expr),+) => {
                 $element$(.capture_action(cx.listener(|this, _: &input::$action, _, cx| {
-                    this.helped(cx, |helper, cx| helper.step($rows, cx));
+                    this.helped(
+                        cx,
+                        |line, cx| line.step($rows, cx),
+                        |helper, cx| helper.step($rows, cx),
+                    );
                 })))+
             };
         }
@@ -632,21 +684,30 @@ impl Render for Document {
             .on_action(cx.listener(Self::cut_line))
             .on_action(cx.listener(Self::toggle_mark))
             .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
-                if !this.helped(cx, Helper::escape) {
+                if !this.helped(cx, CommandLine::escape, Helper::escape) {
                     this.end_mark(cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
-                this.helped(cx, |helper, cx| helper.tab(window, cx));
+                let command = this.command_line.clone();
+                if command.update(cx, |line, cx| line.tab(window, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
+                this.helped(cx, |_, _| false, |helper, cx| helper.tab(window, cx));
             }))
             .capture_action(cx.listener(|this, _: &input::OutdentInline, _, cx| {
-                this.helped(cx, Helper::back_tab);
+                this.helped(cx, |_, _| false, Helper::back_tab);
             }))
             .capture_action(cx.listener(|this, _: &input::ShowCompletions, _, cx| {
-                this.helped(cx, |helper, cx| {
-                    helper.complete_here(cx);
-                    true
-                });
+                this.helped(
+                    cx,
+                    |_, _| false,
+                    |helper, cx| {
+                        helper.complete_here(cx);
+                        true
+                    },
+                );
             }))
             .capture_action(cx.listener(|this, _: &input::Copy, _, cx| this.end_mark(cx)))
             .on_mouse_down(
@@ -677,9 +738,19 @@ impl Render for Document {
                     .size_full()
                     .h_full()
                     .bordered(false)
-                    .appearance(false),
+                    .appearance(false)
+                    .context_menu(move |menu, _, cx| {
+                        let menu = menu
+                            .menu("Explain", Box::new(keymap::ExplainCode))
+                            .menu("Fix", Box::new(keymap::FixCode))
+                            .menu("Put in the chat", Box::new(keymap::SendToChat))
+                            .separator();
+                        let can = editor.read(cx).context_menu_capabilities();
+                        input::default_context_menu(menu, can)
+                    }),
             ),
         )
-        .children(self.helper().cloned())
+        .children(helper)
+        .child(self.command_line.clone())
     }
 }

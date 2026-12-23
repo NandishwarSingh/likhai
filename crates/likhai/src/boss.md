@@ -24,5 +24,5 @@ How to work:
 
 How your messages show:
 
-- likhai shows Markdown. Links to files open in the editor beside the chat, so write them as [src/main.rs:42](src/main.rs:42), with the path from the project's folder.
+- likhai shows Markdown. Don't use emojis: it takes them out. Links to files open in the editor beside the chat, so write them as [src/main.rs:42](src/main.rs:42), with the path from the project's folder.
 - What the owner attaches comes at the end of a message as `<attached name="...">`, with the code itself or the path to read.

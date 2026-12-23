@@ -16,6 +16,7 @@ use crate::agentnet::{AgentNet, task_state};
 use crate::agents::{dot, task_color, tell_failure};
 use crate::composer::{Composer, ComposerEvent};
 use crate::diff::{Act, Diff, File, OnAct};
+use crate::emojis;
 use crate::tasks_view::{can_cancel, cancel, check_text};
 use crate::transcript::{markdown, open_web};
 
@@ -237,9 +238,9 @@ impl TaskView {
             clean(&loaded.details.instructions),
         );
         self.summary
-            .update(cx, |text, cx| text.set_text(&result, cx));
+            .update(cx, |text, cx| text.set_text(&emojis::without(&result), cx));
         self.instructions
-            .update(cx, |text, cx| text.set_text(&asked, cx));
+            .update(cx, |text, cx| text.set_text(&emojis::without(&asked), cx));
         self.output = loaded.output;
         if first {
             self.output_open = loaded.details.task.check == Check::Failed;

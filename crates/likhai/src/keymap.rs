@@ -54,6 +54,12 @@ actions!(
         PreviousProblem,
         /// Back to where the last jump to a definition came from.
         GoBack,
+        /// Has a model explain the selected code.
+        ExplainCode,
+        /// Has a model write a better version of the selected code.
+        FixCode,
+        /// Which model answers.
+        ChooseModel,
         ShowKeys,
         NewWindow,
         OpenFolder,
@@ -72,6 +78,10 @@ pub enum Place {
     Terminal,
     Agents,
     Changes,
+    /// What a model said about some code.
+    Answer,
+    /// A change it wants to make.
+    Proposal,
 }
 
 /// The few keys worth showing all the time at the bottom of the window.
@@ -138,6 +148,22 @@ pub fn short_hints(place: Place) -> &'static [(&'static str, &'static str)] {
             ("Esc", "close"),
             ("F1", "all keys"),
         ],
+        Place::Answer => &[
+            ("Esc", "close"),
+            ("Up Down", "scroll"),
+            ("Tab", "ask more"),
+            ("Cmd+Alt+M", "who answers"),
+            ("^]", "code"),
+            ("F1", "all keys"),
+        ],
+        Place::Proposal => &[
+            ("Enter", "make the change"),
+            ("Esc", "leave it"),
+            ("Up Down", "scroll"),
+            ("Tab", "say what's wrong"),
+            ("Cmd+Alt+M", "who answers"),
+            ("F1", "all keys"),
+        ],
         Place::Everywhere => &[
             ("^O", "open a file"),
             ("Cmd+Shift+F", "search"),
@@ -188,6 +214,11 @@ pub const HINTS: &[Hint] = &[
         "make this pane larger or smaller",
         Place::Everywhere,
     ),
+    hint(
+        "Cmd+Alt+M",
+        "which model answers # commands",
+        Place::Everywhere,
+    ),
     hint("F1", "every key", Place::Everywhere),
     hint("Enter", "send, Shift+Enter for a new line", Place::Chat),
     hint("Esc", "stop the reply", Place::Chat),
@@ -226,6 +257,13 @@ pub const HINTS: &[Hint] = &[
     hint("F12", "where it's defined, also Cmd+click", Place::Code),
     hint("Ctrl+-", "back from there", Place::Code),
     hint("F8 / Shift+F8", "next / previous error", Place::Code),
+    hint("Cmd+E", "explain the code here", Place::Code),
+    hint("Cmd+Shift+E", "fix the code here", Place::Code),
+    hint(
+        "#explain! #fix! #model!",
+        "on a line of their own, then Enter",
+        Place::Code,
+    ),
 ];
 
 /// The code editor, and not the other text fields, which share its keys.
@@ -259,6 +297,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl--", GoBack, NOT_TERMINAL),
         KeyBinding::new("f8", NextProblem, NOT_TERMINAL),
         KeyBinding::new("shift-f8", PreviousProblem, NOT_TERMINAL),
+        KeyBinding::new("cmd-e", ExplainCode, NOT_TERMINAL),
+        KeyBinding::new("cmd-shift-e", FixCode, NOT_TERMINAL),
+        KeyBinding::new("cmd-alt-m", ChooseModel, Some("Workspace")),
         KeyBinding::new("ctrl-s", Save, NOT_TERMINAL),
         KeyBinding::new("cmd-s", Save, NOT_TERMINAL),
         KeyBinding::new("ctrl-w", SaveAs, NOT_TERMINAL),

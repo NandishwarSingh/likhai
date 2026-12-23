@@ -91,6 +91,16 @@ pub struct Settings {
     pub projects: Vec<PathBuf>,
     /// Language servers that likhai said once how to install.
     pub told_missing: BTreeSet<String>,
+    /// Who answers the # commands. Never one that costs money.
+    pub model: Option<Model>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Model {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
 }
 
 /// `~/Library/Application Support/likhai`, or `$LIKHAI_STATE` for checks.

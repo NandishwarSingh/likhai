@@ -11,6 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex
 use gpui_kit::*;
 use likhai_files::save;
 
+use crate::command_line::Run;
 use crate::document::{Document, DocumentEvent};
 use crate::helper::Target;
 use crate::servers::Servers;
@@ -25,6 +26,7 @@ pub enum CodeEvent {
     Saved(PathBuf),
     Closed(PathBuf),
     Say(SharedString),
+    Run(Entity<Document>, Run),
 }
 
 struct Open {
@@ -365,6 +367,9 @@ impl CodePane {
                 }
                 DocumentEvent::GoTo(target) => this.jump(target.clone(), window, cx),
                 DocumentEvent::Say(text) => cx.emit(CodeEvent::Say(text.clone())),
+                DocumentEvent::Run(run) => {
+                    cx.emit(CodeEvent::Run(document.clone(), run.clone()));
+                }
             }
             cx.notify();
         });
@@ -385,6 +390,22 @@ impl CodePane {
         self.show(index, cx);
         if !self.open.is_empty() {
             window.focus(&self.focus_handle(cx), cx);
+        }
+    }
+
+    /// Shows a line of an open file.
+    pub fn bring(
+        &mut self,
+        document: &Entity<Document>,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.open.iter().position(|open| open.document == *document);
+        if let Some(index) = index {
+            self.open[index].passing = false;
+            self.switch(index, window, cx);
+            document.update(cx, |document, cx| document.show_line(line, cx));
         }
     }
 

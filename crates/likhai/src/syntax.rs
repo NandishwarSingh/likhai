@@ -169,6 +169,18 @@ impl SyntaxContextProvider for Syntax {
     }
 }
 
+/// The tree of a whole text, unless there is no grammar for it or it takes
+/// longer than `budget`.
+pub(crate) fn tree(language: &str, text: &Rope, budget: Duration) -> Option<Tree> {
+    if text.len() > MAX_BYTES {
+        return None;
+    }
+    let grammar = LanguageRegistry::singleton().language(language)?.language?;
+    let mut parser = Parser::new();
+    parser.set_language(&grammar).ok()?;
+    parse(&mut parser, text, None, Some(budget))
+}
+
 fn parse(
     parser: &mut Parser,
     text: &Rope,
@@ -263,25 +275,32 @@ fn same_end(old: &Rope, new: &Rope, limit: usize) -> usize {
     same
 }
 
-fn context(tree: &Tree, text: &Rope, offset: usize) -> SyntaxContext {
+pub(crate) fn context(tree: &Tree, text: &Rope, offset: usize) -> SyntaxContext {
     let root = tree.root_node();
     let mut node = root.descendant_for_byte_range(offset, offset);
     while let Some(n) = node {
         if n.is_named()
             && let Some(found) = kind(n.kind())
         {
-            // Right before the opening quote is still outside the string.
-            if found == SyntaxContext::String && offset == n.start_byte() {
-                return SyntaxContext::Code;
+            // Right before the opening quote or slash is still outside. The
+            // closing quote and the text are nodes of their own in some
+            // languages, and what they're part of starts earlier.
+            let before = found != SyntaxContext::Code && offset == n.start_byte();
+            // Rust's doc comments end after the line break.
+            let after = found == SyntaxContext::Comment
+                && offset == n.end_byte()
+                && at_line_start(text, offset)
+                && line_comment(text, n.start_byte());
+            if !before && !after {
+                return found;
             }
-            return found;
         }
         node = n.parent();
     }
     // At the end of a line comment the tree gives what's around it, but typing
     // there still adds to the comment.
     if offset > 0
-        && !matches!(text.byte(offset - 1), b'\n' | b'\r')
+        && !at_line_start(text, offset)
         && let Some(before) = root.named_descendant_for_byte_range(offset - 1, offset - 1)
         && kind(before.kind()) == Some(SyntaxContext::Comment)
         && before.end_byte() == offset
@@ -290,6 +309,10 @@ fn context(tree: &Tree, text: &Rope, offset: usize) -> SyntaxContext {
         return SyntaxContext::Comment;
     }
     SyntaxContext::Code
+}
+
+fn at_line_start(text: &Rope, offset: usize) -> bool {
+    offset == 0 || matches!(text.byte(offset - 1), b'\n' | b'\r')
 }
 
 fn kind(name: &str) -> Option<SyntaxContext> {
@@ -344,6 +367,11 @@ mod tests {
             ("// a note|\nfn a() {}", SyntaxContext::Comment),
             ("/* a */| fn a() {}", SyntaxContext::Code),
             ("fn a() {} // é|", SyntaxContext::Comment),
+            ("/// a\n|\nfn a() {}", SyntaxContext::Code),
+            ("/// a\n|/// b\nfn a() {}", SyntaxContext::Code),
+            ("/// a|\nfn a() {}", SyntaxContext::Comment),
+            ("fn a() { let b = \"|xy\"; }", SyntaxContext::String),
+            ("fn a() { let b = \"xy|\"; }", SyntaxContext::String),
         ] {
             assert_eq!(at(&syntax, text), expected, "{text}");
         }

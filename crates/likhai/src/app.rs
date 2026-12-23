@@ -16,8 +16,8 @@ use crate::keymap::{CloseWindow, NewWindow, OpenFolder, Quit};
 use crate::state::{Project, Settings};
 use crate::workspace::{self, Folder, Workspace};
 use crate::{
-    changes_view, chat, composer, files, keymap, menus, picker, syntax, task_view, tasks_view,
-    terminal, theme,
+    answer_view, changes_view, chat, composer, files, keymap, menus, model_picker, picker, syntax,
+    task_view, tasks_view, terminal, theme,
 };
 
 /// How long the app stays when nobody asks it for a window. The command that
@@ -61,6 +61,8 @@ pub fn init(state: PathBuf, programs: Programs, cx: &mut App) {
     tasks_view::bind(cx);
     task_view::bind(cx);
     changes_view::bind(cx);
+    answer_view::bind(cx);
+    model_picker::bind(cx);
     menus::install(cx);
     let old = state.clone();
     cx.background_executor()

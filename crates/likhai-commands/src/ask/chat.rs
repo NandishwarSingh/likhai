@@ -3,20 +3,26 @@
 use serde_json::{Value, json};
 
 use super::{Answer, AskError, CancelFlag, Request, error::tidy, http, sse::Events};
-use crate::models::Model;
+use crate::models::{Model, Price, Provider};
 
 /// How much of an answer that isn't a stream is kept to find an error in it.
 const MAX_PLAIN: usize = 64 * 1024;
 
 pub fn body(request: &Request, model: &Model) -> Value {
-    json!({
+    let mut body = json!({
         "model": model.id,
         "stream": true,
         "messages": [
             { "role": "system", "content": request.system },
             { "role": "user", "content": request.prompt },
         ],
-    })
+    });
+    // A model that was free when it was chosen may cost money by now. With this
+    // OpenRouter turns the question down instead of sending a bill.
+    if (model.provider, model.price) == (Provider::OpenRouter, Price::Free) {
+        body["provider"] = json!({ "max_price": { "prompt": 0, "completion": 0 } });
+    }
+    body
 }
 
 pub fn read(

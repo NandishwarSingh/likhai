@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Answer, AskError, CancelFlag, Request, Servers, ask, ask_within};
 use crate::{
@@ -162,6 +162,27 @@ fn an_answer_arrives_piece_by_piece() {
     assert_eq!(body["stream"], true);
     assert_eq!(body["messages"][0]["content"], "Be short.");
     assert_eq!(body["messages"][1]["content"], "What is this?");
+    // It was free when it was chosen, and it can't become anything else.
+    let most = json!({ "prompt": 0, "completion": 0 });
+    assert_eq!(body["provider"]["max_price"], most);
+}
+
+#[test]
+fn only_a_free_model_of_openrouter_gets_a_limit() {
+    let question = Request::new("", "");
+    let limit = |provider, price| {
+        let model = Model {
+            price,
+            ..model(provider)
+        };
+        super::chat::body(&question, &model)
+            .get("provider")
+            .is_some()
+    };
+    assert!(limit(Provider::OpenRouter, Price::Free));
+    assert!(!limit(Provider::OpenRouter, Price::Unknown));
+    // Local servers may refuse what they don't know.
+    assert!(!limit(Provider::Local, Price::Free));
 }
 
 #[test]
@@ -554,8 +575,9 @@ fn claude_not_being_there_or_stopping_early() {
     const HALF: &str =
         r#"echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"half"}}}'"#;
     for script in [HALF.to_owned(), format!("{HALF}\nsleep 30")] {
+        // On a busy Mac a new script can take a second to start.
         let (shown, result) =
-            Claude::new(&script).ask(Duration::from_secs(1), &CancelFlag::default());
+            Claude::new(&script).ask(Duration::from_secs(4), &CancelFlag::default());
         assert_eq!((shown.as_str(), result), ("half", Err(AskError::CutOff)));
     }
 }

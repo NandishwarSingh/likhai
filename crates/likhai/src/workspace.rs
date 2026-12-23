@@ -1,6 +1,8 @@
 //! One window for one project: the lists on the left, the chat in the middle,
 //! code beside it and terminals at the bottom.
 
+mod commands;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ use likhai_review::{Recorder, Touched};
 use crate::agent_view::{AgentView, AgentViewEvent};
 use crate::agentnet::{AgentNet, News, news};
 use crate::agents::{Agents, AgentsEvent, Shown as Side, tell_failure};
+use crate::answer_view::AnswerView;
 use crate::app;
 use crate::boss::Programs;
 use crate::changes_view::{ChangesEvent, ChangesView};
@@ -43,6 +46,8 @@ use crate::keymap::{
     ToggleChat, ToggleFiles, ToggleTerminal, Wider,
 };
 use crate::message::{Attached, Code};
+use crate::model_picker::ModelPicker;
+use crate::models::{Models, ModelsEvent};
 use crate::picker::{Mode, Picker, PickerEvent};
 use crate::servers::{self, Missing, Servers, ServersEvent, Status};
 use crate::state::{self, Project, Settings};
@@ -68,6 +73,7 @@ enum At {
     Files,
     Agents,
     Changes,
+    Answer,
     Elsewhere,
 }
 
@@ -77,6 +83,7 @@ enum Middle {
     Agent(Entity<AgentView>),
     Tasks(Entity<TasksView>),
     Task(Entity<TaskView>),
+    Answer(Entity<AnswerView>),
 }
 
 pub struct Workspace {
@@ -100,6 +107,11 @@ pub struct Workspace {
     files: Entity<Files>,
     code: Entity<CodePane>,
     servers: Entity<Servers>,
+    /// Who answers the # commands.
+    models: Entity<Models>,
+    model_picker: Option<(Entity<ModelPicker>, Subscription)>,
+    /// Whether the chat was folded when an answer took its place.
+    folded_before_answer: bool,
     /// What the chats changed, for all of them.
     recorder: Arc<Recorder>,
     /// The changes of a chat, in the place of the code while `reviewing`.
@@ -210,6 +222,7 @@ impl Workspace {
             is_wide(&root),
         ));
         let servers = cx.new(|cx| Servers::new(root.clone(), &programs, cx));
+        let models = cx.new(|_| Models::new(state, &programs));
         let setting = Rc::new(Setting {
             root: root.clone(),
             state: state.to_owned(),
@@ -250,6 +263,10 @@ impl Workspace {
             cx.subscribe_in(&code, window, Self::on_code),
             cx.subscribe_in(&servers, window, Self::on_servers),
             cx.observe(&servers, |_, _, cx| cx.notify()),
+            cx.subscribe(&models, |this, _, event, cx| {
+                let ModelsEvent::Say(text) = event;
+                this.say(text.clone(), cx);
+            }),
             cx.subscribe_in(&terminals, window, Self::on_terminals),
             cx.observe(&code, |_, _, cx| cx.notify()),
             cx.observe(&files, |this, _, cx| this.remember(cx)),
@@ -274,6 +291,9 @@ impl Workspace {
             files,
             code,
             servers,
+            models,
+            model_picker: None,
+            folded_before_answer: false,
             recorder,
             review: None,
             reviewing: false,
@@ -517,6 +537,7 @@ impl Workspace {
                     .detach();
             }
             CodeEvent::Say(text) => return self.say(text.clone(), cx),
+            CodeEvent::Run(document, run) => return self.run(document, run, window, cx),
             CodeEvent::Changed | CodeEvent::Opened(_) | CodeEvent::Closed(_) => {}
         }
         self.note = None;
@@ -922,7 +943,7 @@ impl Workspace {
                 (Side::Agent(view.worker().to_owned()), view.composer())
             }
             Middle::Task(view) => (Side::Task(view.read(cx).id()), view.read(cx).composer()),
-            Middle::Chat | Middle::Tasks(_) => return,
+            Middle::Chat | Middle::Tasks(_) | Middle::Answer(_) => return,
         };
         let text = composer.read(cx).text(cx);
         if !text.trim().is_empty() {
@@ -992,6 +1013,7 @@ impl Workspace {
             Middle::Agent(view) => view.focus_handle(cx),
             Middle::Tasks(view) => view.focus_handle(cx),
             Middle::Task(view) => view.focus_handle(cx),
+            Middle::Answer(view) => view.focus_handle(cx),
         }
     }
 
@@ -1001,6 +1023,7 @@ impl Workspace {
             Middle::Agent(view) => self.in_middle(view.clone()),
             Middle::Tasks(view) => self.in_middle(view.clone()),
             Middle::Task(view) => self.in_middle(view.clone()),
+            Middle::Answer(view) => self.in_middle(view.clone()),
         }
     }
 
@@ -1092,7 +1115,7 @@ impl Workspace {
         match at {
             At::Files => layout.side = (layout.side + wider * RESIZE_STEP).clamp(160., 560.),
             At::Code | At::Changes => layout.code = (layout.code + wider * RESIZE_STEP).max(280.),
-            At::Chat | At::Agents | At::Elsewhere => {
+            At::Chat | At::Agents | At::Answer | At::Elsewhere => {
                 layout.code = (layout.code - wider * RESIZE_STEP).max(280.);
             }
             At::Terminal => {}
@@ -1159,7 +1182,10 @@ impl Workspace {
         } else if matches!(self.middle, Middle::Chat) && inside(self.chat(cx).focus_handle(cx)) {
             At::Chat
         } else if inside(self.middle_handle.clone()) {
-            At::Agents
+            match self.middle {
+                Middle::Answer(_) => At::Answer,
+                _ => At::Agents,
+            }
         } else {
             At::Elsewhere
         }
@@ -1206,7 +1232,7 @@ impl Workspace {
             At::Files => self
                 .files
                 .update(cx, |files, cx| files.new_file(&files::NewFile, window, cx)),
-            At::Chat | At::Agents => {
+            At::Chat | At::Agents | At::Answer => {
                 self.chats.update(cx, |chats, cx| chats.start(window, cx));
             }
             At::Code | At::Changes | At::Elsewhere => {
@@ -1226,6 +1252,7 @@ impl Workspace {
                 .update(cx, |chats, cx| chats.close_active(window, cx)),
             At::Agents => self.show_chat(window, cx),
             At::Changes => self.close_changes(window, cx),
+            At::Answer => self.close_answer(window, cx),
             _ => self
                 .code
                 .update(cx, |code, cx| code.close_active(window, cx)),
@@ -1347,9 +1374,10 @@ impl Workspace {
             Mode::Project => self.selected_text(cx).unwrap_or(self.searched.clone()),
             Mode::File | Mode::Line | Mode::Problems => SharedString::default(),
         };
-        if self.picker.is_none() {
+        if self.picker.is_none() && self.model_picker.is_none() {
             self.before_picker = window.focused(cx);
         }
+        self.model_picker = None;
         if !self.scanned && matches!(mode, Mode::File | Mode::Project) {
             self.scan(cx);
         }
@@ -1673,6 +1701,10 @@ impl Workspace {
             At::Files => keymap::Place::Files,
             At::Agents => keymap::Place::Agents,
             At::Changes => keymap::Place::Changes,
+            At::Answer => match self.answer() {
+                Some(answer) if answer.read(cx).change().is_some() => keymap::Place::Proposal,
+                _ => keymap::Place::Answer,
+            },
             At::Elsewhere => keymap::Place::Everywhere,
         });
         let code = self.code.read(cx);
@@ -2099,6 +2131,9 @@ impl Render for Workspace {
                 this.code.update(cx, |code, cx| code.go_back(window, cx));
             }))
             .on_action(cx.listener(Self::show_keys))
+            .on_action(cx.listener(Self::explain_code))
+            .on_action(cx.listener(Self::fix_code))
+            .on_action(cx.listener(Self::choose_model))
             .child(quiet(self.draw_title(cx)))
             .child(div().flex_1().min_h_0().child(panes))
             .child(quiet(self.draw_status(window, cx)))
@@ -2106,6 +2141,10 @@ impl Render for Workspace {
                 self.picker
                     .as_ref()
                     .map(|(picker, _)| Self::overlay(px(60.), picker.clone())),
+            )
+            .children(
+                self.model_picker()
+                    .map(|picker| Self::overlay(px(60.), picker.clone())),
             )
             .when(self.keys_shown, |window| {
                 window.child(Self::overlay(px(80.), self.draw_keys(cx)))

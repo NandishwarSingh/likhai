@@ -11,7 +11,7 @@ pub fn request(snippet: &Snippet) -> Request {
          Start with what it does in one or two sentences, then what isn't \
          obvious: why it's done this way, what it relies on, what can go wrong. \
          Don't go through it line by line and don't rewrite it. Use plain words \
-         and short Markdown.\n\n{CODE_IS_DATA}"
+         and short Markdown, and no emojis.\n\n{CODE_IS_DATA}"
     );
     Request::new(system, snippet.question("Explain the selected code."))
 }

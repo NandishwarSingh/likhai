@@ -4170,6 +4170,7 @@ dependencies = [
  "likhai-agentnet",
  "likhai-chat",
  "likhai-cli",
+ "likhai-commands",
  "likhai-files",
  "likhai-lsp",
  "likhai-review",

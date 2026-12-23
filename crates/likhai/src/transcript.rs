@@ -17,21 +17,28 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_agentnet::{Change, Entry, EntryKind, ToolOutput, ToolStatus};
 
+use crate::emojis::Sieve;
+
 /// Lines longer than this are hard to read.
 const WIDTH: Pixels = px(780.);
-const FADE: Duration = Duration::from_millis(120);
+pub const FADE: Duration = Duration::from_millis(120);
 
 /// Markdown, taken apart only once it's on screen: a long chat would take
 /// seconds to open otherwise.
 #[derive(Default)]
 pub struct Markdown {
+    /// As it was written. What's shown is without emojis.
     source: String,
+    sieve: Sieve,
     view: Option<Entity<TextViewState>>,
 }
 
 impl Markdown {
     fn new(source: String) -> Self {
-        Self { source, view: None }
+        Self {
+            source,
+            ..Self::default()
+        }
     }
 
     pub fn source(&self) -> &str {
@@ -41,7 +48,8 @@ impl Markdown {
     fn add(&mut self, more: &str, cx: &mut App) {
         self.source.push_str(more);
         if let Some(view) = &self.view {
-            view.update(cx, |view, cx| view.push_str(more, cx));
+            let more = self.sieve.sift(more);
+            view.update(cx, |view, cx| view.push_str(&more, cx));
         }
     }
 
@@ -50,15 +58,19 @@ impl Markdown {
             return;
         }
         if let Some(view) = &self.view {
-            view.update(cx, |view, cx| view.set_text(&source, cx));
+            self.sieve = Sieve::default();
+            let text = self.sieve.sift(&source);
+            view.update(cx, |view, cx| view.set_text(&text, cx));
         }
         self.source = source;
     }
 
     fn view(&mut self, cx: &mut App) -> &Entity<TextViewState> {
         self.view.get_or_insert_with(|| {
+            self.sieve = Sieve::default();
+            let text = self.sieve.sift(&self.source);
             cx.new(|cx| {
-                TextViewState::markdown(&self.source, cx)
+                TextViewState::markdown(&text, cx)
                     .motion(TextViewMotion::default().with_stream_fade(FADE))
             })
         })

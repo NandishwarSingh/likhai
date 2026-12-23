@@ -19,6 +19,18 @@ pub struct Programs {
     /// Claude Code's own folder, with the conversations in it.
     pub claude_config: PathBuf,
     pub language_servers: LanguageServers,
+    pub models: ModelServers,
+}
+
+/// Who answers the # commands besides Claude.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ModelServers {
+    #[default]
+    Nowhere,
+    /// OpenRouter with a key from the Keychain, and Ollama or LM Studio.
+    Real,
+    /// Somewhere else, with keys that are forgotten.
+    At { openrouter: String, local: String },
 }
 
 /// Where to look for them.
@@ -44,6 +56,7 @@ impl Programs {
             agentnet_home: folder("AGENTNET_HOME", ".agentnet"),
             claude_config: folder("CLAUDE_CONFIG_DIR", ".claude"),
             language_servers: LanguageServers::Installed,
+            models: ModelServers::Real,
         }
     }
 

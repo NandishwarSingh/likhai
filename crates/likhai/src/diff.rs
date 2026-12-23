@@ -207,6 +207,14 @@ impl Diff {
         })
     }
 
+    /// The first line that's different, in the new text where it's there.
+    pub fn first_line(&self) -> Option<usize> {
+        match self.open_at(1)? {
+            Act::Open { line, .. } => line,
+            _ => None,
+        }
+    }
+
     pub fn undo_at(&self, part: usize) -> Option<Act> {
         match self.items.get(part)? {
             Item::File(file) => {

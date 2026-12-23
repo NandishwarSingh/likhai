@@ -115,6 +115,23 @@ pub fn files(changes: &[FileChange], root: &Path) -> Vec<File> {
     changes.iter().map(file).collect()
 }
 
+/// A change that hasn't been made, so there is nothing to undo.
+pub fn proposal(path: &Path, hunks: &[Hunk]) -> File {
+    let mut pieces = pieces(hunks);
+    for piece in &mut pieces {
+        piece.id = None;
+    }
+    File {
+        path: path.to_owned(),
+        from: None,
+        what: "",
+        added: hunks.iter().map(|hunk| hunk.new_lines.len()).sum(),
+        removed: hunks.iter().map(|hunk| hunk.old_lines.len()).sum(),
+        pieces,
+        can_undo: false,
+    }
+}
+
 fn pieces(hunks: &[Hunk]) -> Vec<Piece> {
     let mut pieces = Vec::with_capacity(hunks.len());
     // Where the lines end that are on screen already.

@@ -11,16 +11,23 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Root, ThemeMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use likhai::boss::{LanguageServers, Programs};
+use likhai::boss::{LanguageServers, ModelServers, Programs};
 use likhai::chat::{Chat, Mark};
 use likhai::transcript::{Row, Transcript};
 use likhai::workspace::{Folder, Workspace};
 use rusqlite::Connection;
+use serde_json::json;
 use tempfile::{TempDir, tempdir};
 
 /// Answers every message with what it got, and asks before it does more when
 /// it's told to.
 pub const BOSS: &str = r#"#!/bin/sh
+# One question of a # command, not a chat.
+case "$*" in *--no-session-persistence*)
+  cat > "$CLAUDE_LOG.question"
+  cat "$CLAUDE_LOG.answer"
+  exit ;;
+esac
 echo "$@" >> "$CLAUDE_LOG"
 say() { echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$1"'"}]}}'; }
 finish() { echo '{"type":"result","is_error":false,"result":"","usage":{}}'; }
@@ -160,12 +167,30 @@ impl World {
             agentnet_home: self.home.path().to_owned(),
             claude_config: self.home.path().join("config"),
             language_servers: LanguageServers::In(self.home.path().join("servers")),
+            models: ModelServers::Nowhere,
         }
     }
 
     /// Everything the stand-in was started with and told.
     pub fn log(&self) -> String {
         fs::read_to_string(self.home.path().join("log")).unwrap_or_default()
+    }
+
+    /// What Claude says to the next # command.
+    pub fn answer(&self, pieces: &[&str]) {
+        let mut lines = String::new();
+        for piece in pieces {
+            let delta = json!({ "type": "text_delta", "text": piece });
+            let event = json!({ "type": "stream_event", "event": { "delta": delta } });
+            lines += &format!("{event}\n");
+        }
+        let end = json!({ "type": "result", "subtype": "success", "is_error": false });
+        fs::write(self.at("log.answer"), format!("{lines}{end}\n")).unwrap();
+    }
+
+    /// What Claude was asked by the last # command.
+    pub fn question(&self) -> String {
+        fs::read_to_string(self.at("log.question")).unwrap_or_default()
     }
 
     /// Lets a late edit happen now.
@@ -177,7 +202,15 @@ impl World {
         &self,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
-        let (root, state, programs) = (self.root(), self.state.path(), self.programs());
+        self.window_with(self.programs(), cx)
+    }
+
+    pub fn window_with<'a>(
+        &self,
+        programs: Programs,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (root, state) = (self.root(), self.state.path());
         let folder = Folder::open(&root).unwrap();
         let mut opened = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -206,6 +239,8 @@ pub fn start(cx: &mut TestAppContext) {
         likhai::tasks_view::bind(cx);
         likhai::task_view::bind(cx);
         likhai::changes_view::bind(cx);
+        likhai::answer_view::bind(cx);
+        likhai::model_picker::bind(cx);
     });
     cx.executor().allow_parking();
 }

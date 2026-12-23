@@ -159,7 +159,11 @@ pub fn parse_openrouter(json: &str) -> anyhow::Result<Vec<Model>> {
         .filter(writes_text)
         .map(|m| Model {
             price: price(&m.pricing),
-            name: m.name.unwrap_or_else(|| m.id.clone()),
+            // Its price is told beside it.
+            name: match m.name {
+                Some(name) => name.trim_end_matches("(free)").trim_end().into(),
+                None => m.id.clone(),
+            },
             id: m.id,
             provider: Provider::OpenRouter,
         })
