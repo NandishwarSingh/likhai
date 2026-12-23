@@ -24,6 +24,15 @@ pub const BOSS: &str = r#"#!/bin/sh
 echo "$@" >> "$CLAUDE_LOG"
 say() { echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$1"'"}]}}'; }
 finish() { echo '{"type":"result","is_error":false,"result":"","usage":{}}'; }
+# Runs a command the way a tool does, with word of it before and after.
+tool() {
+  hook='"tool_name":"'"$1"'","tool_input":{"file_path":"'"$2"'"},"tool_use_id":"t1"'
+  echo '{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"before","input":{'"$hook"'}}}'
+  read -r go
+  eval "$3"
+  echo '{"type":"control_request","request_id":"h2","request":{"subtype":"hook_callback","callback_id":"after","input":{'"$hook"'}}}'
+  read -r go
+}
 read -r init
 while read -r line; do
   printf '%s\n' "$line" >> "$CLAUDE_LOG"
@@ -35,6 +44,13 @@ while read -r line; do
           echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"},"permission_suggestions":[{"type":"addRules"}]}}' ;;
         *question*)
           echo '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which?","header":"h","multiSelect":false,"options":[{"label":"red","description":"d"},{"label":"blue","description":"d"}]}]}}}' ;;
+        *edit*)
+          case "$line" in *late*) while [ ! -e "$CLAUDE_LOG.go" ]; do sleep 0.02; done ;; esac
+          tool Edit "$PWD/a.rs" "printf 'one\\n2\\nthree\\n' > a.rs"
+          say edited; finish ;;
+        *command*)
+          tool Bash "" "echo new > b.txt; printf 'one\\n2\\nthree\\nfour\\n' > a.rs"
+          say ran; finish ;;
         *forever*) say working ;;
         *queue*)
           echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__agentNet__task_create","input":{"instructions":"x"}}]}}'
@@ -145,6 +161,11 @@ impl World {
         fs::read_to_string(self.home.path().join("log")).unwrap_or_default()
     }
 
+    /// Lets a late edit happen now.
+    pub fn go(&self) {
+        fs::write(self.at("log.go"), "").unwrap();
+    }
+
     pub fn window<'a>(
         &self,
         cx: &'a mut TestAppContext,
@@ -177,6 +198,7 @@ pub fn start(cx: &mut TestAppContext) {
         likhai::chat::bind(cx);
         likhai::tasks_view::bind(cx);
         likhai::task_view::bind(cx);
+        likhai::changes_view::bind(cx);
     });
     cx.executor().allow_parking();
 }
@@ -201,11 +223,16 @@ pub fn lines(transcript: &Entity<Transcript>, cx: &mut VisualTestContext) -> Vec
             Row::Text(text) => text.source().to_owned(),
             Row::Thinking(_) => "thinking".into(),
             Row::Tool(tool) => format!("tool {} {:?}", tool.name, tool.status),
+            Row::Changes { count, .. } => {
+                format!("{} files +{} -{}", count.files, count.added, count.removed)
+            }
             Row::Note { text, .. } => format!("* {text}"),
         };
         transcript.rows().iter().map(line).collect()
     })
 }
+
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The script answers from a process of its own, so this waits for real.
 pub fn wait(
@@ -213,7 +240,7 @@ pub fn wait(
     cx: &mut VisualTestContext,
     mut done: impl FnMut(&mut VisualTestContext) -> bool,
 ) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + PATIENCE;
     loop {
         cx.run_until_parked();
         if done(cx) {
@@ -225,8 +252,15 @@ pub fn wait(
 }
 
 pub fn wait_for_row(chat: &Entity<Chat>, row: &str, cx: &mut VisualTestContext) {
-    wait(row, cx, |cx| {
-        rows(chat, cx).iter().any(|r| r == row) && !chat.read_with(cx, |c, _| c.is_working())
+    let mut there = Vec::new();
+    let what = format!("the row {row}");
+    let end = Instant::now() + PATIENCE;
+    wait(&what, cx, |cx| {
+        there = rows(chat, cx);
+        if Instant::now() + Duration::from_millis(500) > end {
+            println!("{there:#?}");
+        }
+        there.iter().any(|r| r == row) && !chat.read_with(cx, |c, _| c.is_working())
     });
 }
 

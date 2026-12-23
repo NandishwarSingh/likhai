@@ -484,6 +484,7 @@ mod tests {
                 tool: "Edit".into(),
                 description: String::new(),
                 input: json!({"file_path": "/work/x/src/a.rs"}),
+                tool_use: String::new(),
                 suggestions,
             })
         };

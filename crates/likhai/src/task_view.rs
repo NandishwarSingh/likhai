@@ -347,7 +347,7 @@ impl TaskView {
             let on_act: OnAct = std::rc::Rc::new(move |act, _, cx| {
                 _ = this.update(cx, |this, cx| this.act(act, cx));
             });
-            let change = self.diff.draw(part - ABOVE, &on_act, cx);
+            let change = self.diff.draw(part - ABOVE, false, &on_act, cx);
             return div().px_5().child(change).into_any_element();
         }
         let theme = cx.theme();

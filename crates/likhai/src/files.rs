@@ -480,17 +480,23 @@ impl Files {
             return;
         };
         let (path, name) = (row.path.clone(), row.name.clone());
-        let result = self.tree.borrow().trash(&path);
-        let gone = result.is_ok();
-        self.done(result, None, window, cx);
-        if gone {
-            if let Some(step) = self.undo.last_mut() {
-                step.back = Some(path);
-            }
+        if self.trash(path, window, cx) {
             self.select(index.min(self.rows.len().saturating_sub(1)), cx);
             let message = format!("{name} is in the Trash. Cmd+Z puts it back.");
             window.push_notification(Notification::info(message), cx);
         }
+    }
+
+    /// Whether it's in the Trash now. When it isn't, the reason is already on
+    /// screen.
+    pub fn trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let result = self.tree.borrow().trash(&path);
+        let gone = result.is_ok();
+        self.done(result, None, window, cx);
+        if gone && let Some(step) = self.undo.last_mut() {
+            step.back = Some(path);
+        }
+        gone
     }
 
     pub fn undo_last(&mut self, _: &UndoLast, window: &mut Window, cx: &mut Context<Self>) {

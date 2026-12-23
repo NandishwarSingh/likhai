@@ -24,7 +24,8 @@ pub enum Reach {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Touched {
     pub path: PathBuf,
-    /// The first line that is different, from 1. None for a deleted file.
+    /// The first line that is different, from 1. None when it was deleted or
+    /// isn't text.
     pub line: Option<usize>,
 }
 
@@ -73,15 +74,22 @@ impl State {
 
 impl Recorder {
     /// `folder` is for copies of the project's files, and must be its own.
-    pub fn new(root: PathBuf, folder: PathBuf) -> Self {
+    /// With `blind` it makes none, for a folder nobody wants to read through.
+    /// Then only the edits that name their file are seen.
+    pub fn new(root: PathBuf, folder: PathBuf, blind: bool) -> Self {
         Self {
             state: Mutex::new(State {
-                shadow: Shadow::new(root.clone(), folder),
+                shadow: Shadow::new(root.clone(), folder, blind),
                 running: Vec::new(),
             }),
             trackers: Mutex::default(),
             root,
         }
+    }
+
+    /// Makes the first copies, so that the first command doesn't wait for them.
+    pub fn prepare(&self) {
+        lock(&self.state).look();
     }
 
     /// Call it before a tool starts, which has to wait until this returns.
@@ -91,7 +99,7 @@ impl Recorder {
         match &reach {
             Reach::Nothing => return,
             Reach::File(path) => {
-                let path = self.root.join(path);
+                let path = real(&self.root.join(path));
                 if let Some(old) = Old::read(&path) {
                     seen.insert(path, old);
                 }
@@ -140,8 +148,9 @@ impl Recorder {
     }
 
     /// A reply is over, also when it was stopped in the middle of something.
-    pub fn end_turn(&self, chat: u64) -> Vec<Touched> {
-        self.end(|running| running.chat == chat)
+    /// The next one may have started already.
+    pub fn end_turn(&self, chat: u64, message: u64) -> Vec<Touched> {
+        self.end(|running| running.chat == chat && running.message <= message)
     }
 
     fn end(&self, is_over: impl Fn(&Running) -> bool) -> Vec<Touched> {
@@ -170,9 +179,9 @@ impl Recorder {
                 if now.content == old.content {
                     continue;
                 }
-                let line = now
-                    .content
-                    .map(|now| first_difference(old.content.as_deref().unwrap_or_default(), &now));
+                let before = old.content.as_deref().unwrap_or_default();
+                let text = now.content.filter(|now| std::str::from_utf8(now).is_ok());
+                let line = text.map(|now| first_difference(before, &now));
                 // Outside the project, which isn't ours to show.
                 if tracker.before_with(running.message, &path, old).is_ok() {
                     touched.push(Touched { path, line });
@@ -206,6 +215,11 @@ impl Recorder {
         tracker.map_or_else(Vec::new, |tracker| tracker.changes(scope))
     }
 
+    /// How many undos can still be taken back.
+    pub fn undone(&self, chat: u64) -> usize {
+        lock(&self.trackers).get(&chat).map_or(0, Tracker::undone)
+    }
+
     pub fn undo_piece(&self, chat: u64, scope: Scope, path: &Path, id: u64) -> Result<()> {
         self.undo(chat, |tracker| tracker.undo_hunk(scope, path, id))?;
         self.saved(path);
@@ -233,6 +247,17 @@ impl Recorder {
         let mut trackers = lock(&self.trackers);
         let tracker = trackers.get_mut(&chat);
         act(tracker.context("this chat hasn't changed anything")?)
+    }
+}
+
+/// The path without links in it, also when the file isn't there yet.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real(parent).join(name),
+        _ => path.to_owned(),
     }
 }
 

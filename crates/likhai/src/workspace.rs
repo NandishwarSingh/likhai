@@ -2,8 +2,10 @@
 //! code beside it and terminals at the bottom.
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,12 +22,14 @@ use likhai_cli::Waiting;
 use likhai_files::find::Index;
 use likhai_files::tree::Tree;
 use likhai_files::watch::{self, Watcher};
+use likhai_review::{Recorder, Touched};
 
 use crate::agent_view::{AgentView, AgentViewEvent};
 use crate::agentnet::{AgentNet, News, news};
 use crate::agents::{Agents, AgentsEvent, Shown as Side, tell_failure};
 use crate::app;
 use crate::boss::Programs;
+use crate::changes_view::{ChangesEvent, ChangesView};
 use crate::chat::{Chat, Setting};
 use crate::chats::{Chats, ChatsEvent, heading};
 use crate::code_pane::{CodeEvent, CodePane, Place};
@@ -33,7 +37,8 @@ use crate::files::{self, Files, FilesEvent};
 use crate::keymap::{
     self, Back, CloseTab, FindNext, FindPrevious, GoToLine, Narrower, New, NextTab, OpenByName,
     PreviousTab, Save, SaveAs, SearchProject, SendToChat, Shorter, ShowKeys, ShowPosition,
-    SwitchPane, Taller, ToggleAgents, ToggleChat, ToggleFiles, ToggleTerminal, Wider,
+    SwitchPane, Taller, ToggleAgents, ToggleChanges, ToggleChat, ToggleFiles, ToggleTerminal,
+    Wider,
 };
 use crate::message::{Attached, Code};
 use crate::picker::{Mode, Picker, PickerEvent};
@@ -59,6 +64,7 @@ enum At {
     Terminal,
     Files,
     Agents,
+    Changes,
     Elsewhere,
 }
 
@@ -90,6 +96,14 @@ pub struct Workspace {
     last_task: Option<i64>,
     files: Entity<Files>,
     code: Entity<CodePane>,
+    /// What the chats changed, for all of them.
+    recorder: Arc<Recorder>,
+    /// The changes of a chat, in the place of the code while `reviewing`.
+    review: Option<(Entity<ChangesView>, Subscription)>,
+    reviewing: bool,
+    /// Whether the code shows what the chat changes. Ends when the person
+    /// looks at the code by themselves.
+    following: bool,
     terminals: Entity<Terminals>,
     index: Arc<Mutex<Index>>,
     /// Whether the index knows the names of the files.
@@ -186,10 +200,16 @@ impl Workspace {
         let last_event = project.last_event;
         let net = cx.new(|cx| AgentNet::new(&programs, last_event, cx));
         let agents = cx.new(|cx| Agents::new(net.clone(), cx));
+        let recorder = Arc::new(Recorder::new(
+            root.clone(),
+            copies(state).join(next_copy()),
+            is_wide(&root),
+        ));
         let setting = Rc::new(Setting {
             root: root.clone(),
             state: state.to_owned(),
             programs,
+            recorder: recorder.clone(),
         });
         let (saved, active) = (&project.chats, project.active_chat);
         let chats = cx.new(|cx| Chats::new(setting, saved, active, window, cx));
@@ -246,6 +266,10 @@ impl Workspace {
             last_task: None,
             files,
             code,
+            recorder,
+            review: None,
+            reviewing: false,
+            following: true,
             terminals,
             index,
             scanned: false,
@@ -412,6 +436,7 @@ impl Workspace {
     ) -> Task<bool> {
         // A path through a link and the real one are the same file.
         let path = path.canonicalize().unwrap_or(path);
+        self.reviewing = false;
         self.code
             .update(cx, |code, cx| code.open(path, place, window, cx))
     }
@@ -420,6 +445,7 @@ impl Workspace {
         self.files.update(cx, |files, cx| files.changed(&paths, cx));
         self.code
             .update(cx, |code, cx| code.changed_on_disk(&paths, window, cx));
+        self.refresh_review(cx);
         let index = self.index.clone();
         cx.background_executor()
             .spawn(async move { lock(&index).update(&paths) })
@@ -469,10 +495,15 @@ impl Workspace {
                 }
                 self.tell_chats(window, cx);
             }
-            CodeEvent::Changed
-            | CodeEvent::Opened(_)
-            | CodeEvent::Saved(_)
-            | CodeEvent::Closed(_) => {}
+            CodeEvent::Saved(path) => {
+                // So that a command which runs at the moment isn't said to
+                // have done it.
+                let (recorder, path) = (self.recorder.clone(), path.clone());
+                cx.background_executor()
+                    .spawn(async move { recorder.saved(&path) })
+                    .detach();
+            }
+            CodeEvent::Changed | CodeEvent::Opened(_) | CodeEvent::Closed(_) => {}
         }
         self.note = None;
         self.remember(cx);
@@ -487,7 +518,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChatsEvent::Switched => self.show_chat(window, cx),
+            ChatsEvent::Switched => {
+                self.show_chat(window, cx);
+                let chat = self.chat(cx).downgrade();
+                let same = |view: &Entity<ChangesView>| *view.read(cx).chat() == chat;
+                if self.review.as_ref().is_some_and(|(view, _)| !same(view)) {
+                    self.review = None;
+                    self.reviewing = false;
+                }
+            }
+            ChatsEvent::Sent => self.following = true,
+            ChatsEvent::Touched(chat, places) => self.touched(chat, places, window, cx),
+            ChatsEvent::ShowChanges(reply) => self.show_changes(Some(*reply), window, cx),
             ChatsEvent::Changed | ChatsEvent::NeedsYou(_) => {}
             ChatsEvent::Starting => {
                 let starting = self.net.update(cx, AgentNet::start_service);
@@ -519,6 +561,98 @@ impl Workspace {
         }
         self.remember(cx);
         cx.notify();
+    }
+
+    /// The chat changed files: the code follows it, to the first place.
+    fn touched(
+        &mut self,
+        chat: &Entity<Chat>,
+        places: &[Touched],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_review(cx);
+        if self.at(window, cx) == At::Code {
+            self.stop_following(cx);
+        }
+        let in_front = matches!(self.middle, Middle::Chat) && self.chat(cx) == *chat;
+        if !self.following || self.reviewing || !in_front {
+            return;
+        }
+        let Some((path, line)) = places
+            .iter()
+            .find_map(|place| Some((place.path.clone(), place.line?)))
+        else {
+            return;
+        };
+        let line = u32::try_from(line).unwrap_or(1);
+        self.code
+            .update(cx, |code, cx| code.follow(path, line, window, cx));
+    }
+
+    fn stop_following(&mut self, cx: &mut Context<Self>) {
+        self.following = false;
+        self.code.update(cx, CodePane::keep);
+    }
+
+    fn refresh_review(&self, cx: &mut Context<Self>) {
+        if let Some((view, _)) = self.review.as_ref().filter(|_| self.reviewing) {
+            view.update(cx, ChangesView::refresh);
+        }
+    }
+
+    /// Puts what a reply of the chat in front changed where the code is, or
+    /// what all of them did.
+    fn show_changes(&mut self, reply: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.review {
+            Some((view, _)) => view.update(cx, |view, cx| view.look_at(reply, cx)),
+            None => {
+                let (chat, root) = (self.chat(cx), self.root.clone());
+                let (code, files) = (self.code.clone(), self.files.clone());
+                let view = cx.new(|cx| ChangesView::new(&chat, reply, root, code, files, cx));
+                let events =
+                    cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                        ChangesEvent::Open { path, line } => {
+                            let place = Place {
+                                line: line.and_then(|line| u32::try_from(line).ok()),
+                                column: None,
+                            };
+                            this.open(path.clone(), place, window, cx).detach();
+                        }
+                        ChangesEvent::Close => this.close_changes(window, cx),
+                    });
+                self.review = Some((view, events));
+            }
+        }
+        self.reviewing = true;
+        if let Some((view, _)) = &self.review {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn close_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reviewing = false;
+        window.focus(&self.middle_focus(cx), cx);
+        cx.notify();
+    }
+
+    fn toggle_changes(&mut self, _: &ToggleChanges, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reviewing {
+            self.close_changes(window, cx);
+        } else {
+            self.show_changes(None, window, cx);
+        }
+    }
+
+    pub fn changes_view(&self) -> Option<&Entity<ChangesView>> {
+        let shown = self.review.as_ref().filter(|_| self.reviewing);
+        shown.map(|(view, _)| view)
+    }
+
+    /// Whether there's something beside the chat.
+    fn code_shown(&self, cx: &App) -> bool {
+        self.reviewing || !self.code.read(cx).is_empty()
     }
 
     fn on_news(
@@ -760,7 +894,7 @@ impl Workspace {
 
     /// Without open files the chat has the whole middle, folded or not.
     fn chat_shown(&self, cx: &App) -> bool {
-        !self.project.layout.chat_folded || self.code.read(cx).is_empty()
+        !self.project.layout.chat_folded || !self.code_shown(cx)
     }
 
     fn show_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,7 +917,7 @@ impl Workspace {
     }
 
     fn toggle_chat(&mut self, _: &ToggleChat, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_shown(cx) && !self.code.read(cx).is_empty() {
+        if self.chat_shown(cx) && self.code_shown(cx) {
             self.project.layout.chat_folded = true;
             if self.at(window, cx) == At::Chat {
                 self.focus_main(window, cx);
@@ -826,7 +960,7 @@ impl Workspace {
         let layout = &mut self.project.layout;
         match at {
             At::Files => layout.side = (layout.side + wider * RESIZE_STEP).clamp(160., 560.),
-            At::Code => layout.code = (layout.code + wider * RESIZE_STEP).max(280.),
+            At::Code | At::Changes => layout.code = (layout.code + wider * RESIZE_STEP).max(280.),
             At::Chat | At::Agents | At::Elsewhere => {
                 layout.code = (layout.code - wider * RESIZE_STEP).max(280.);
             }
@@ -868,7 +1002,9 @@ impl Workspace {
 
     /// The code when something is open, otherwise the chat.
     fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = if self.code.read(cx).is_empty() {
+        let handle = if let Some(changes) = self.changes_view() {
+            changes.focus_handle(cx)
+        } else if self.code.read(cx).is_empty() {
             self.middle_focus(cx)
         } else {
             self.code.focus_handle(cx)
@@ -880,6 +1016,11 @@ impl Workspace {
         let inside = |handle: FocusHandle| handle.contains_focused(window, cx);
         if inside(self.terminals.focus_handle(cx)) {
             At::Terminal
+        } else if self
+            .changes_view()
+            .is_some_and(|view| inside(view.focus_handle(cx)))
+        {
+            At::Changes
         } else if inside(self.code.focus_handle(cx)) {
             At::Code
         } else if inside(self.files.focus_handle(cx)) {
@@ -937,7 +1078,10 @@ impl Workspace {
             At::Chat | At::Agents => {
                 self.chats.update(cx, |chats, cx| chats.start(window, cx));
             }
-            At::Code | At::Elsewhere => self.code.update(cx, |code, cx| code.new_file(window, cx)),
+            At::Code | At::Changes | At::Elsewhere => {
+                self.reviewing = false;
+                self.code.update(cx, |code, cx| code.new_file(window, cx));
+            }
         }
     }
 
@@ -950,6 +1094,7 @@ impl Workspace {
                 .chats
                 .update(cx, |chats, cx| chats.close_active(window, cx)),
             At::Agents => self.show_chat(window, cx),
+            At::Changes => self.close_changes(window, cx),
             _ => self
                 .code
                 .update(cx, |code, cx| code.close_active(window, cx)),
@@ -981,7 +1126,7 @@ impl Workspace {
     }
 
     fn switch_pane(&mut self, _: &SwitchPane, window: &mut Window, cx: &mut Context<Self>) {
-        if self.at(window, cx) == At::Code {
+        if matches!(self.at(window, cx), At::Code | At::Changes) {
             self.project.layout.chat_folded = false;
             window.focus(&self.middle_focus(cx), cx);
             self.tell_chats(window, cx);
@@ -1393,6 +1538,7 @@ impl Workspace {
             At::Terminal => keymap::Place::Terminal,
             At::Files => keymap::Place::Files,
             At::Agents => keymap::Place::Agents,
+            At::Changes => keymap::Place::Changes,
             At::Elsewhere => keymap::Place::Everywhere,
         });
         let code = self.code.read(cx);
@@ -1488,7 +1634,8 @@ impl Workspace {
                             .min_w_0()
                             .gap_5()
                             .child(group("Everywhere", keymap::Place::Everywhere))
-                            .child(group("In the chat", keymap::Place::Chat)),
+                            .child(group("In the chat", keymap::Place::Chat))
+                            .child(group("In the changes", keymap::Place::Changes)),
                     )
                     .child(group("In the code", keymap::Place::Code)),
             )
@@ -1537,7 +1684,7 @@ impl Workspace {
         let shown = Shown {
             side: !layout.side_folded,
             chat: self.chat_shown(cx),
-            code: !self.code.read(cx).is_empty(),
+            code: self.code_shown(cx),
             terminals: layout.terminals_open,
         };
         if shown != self.panes.shown {
@@ -1559,9 +1706,19 @@ impl Workspace {
                 )
             })
             .when(shown.code, |group| {
-                let code = resizable_panel()
-                    .size_range(any(280.))
-                    .child(self.code.clone());
+                let code =
+                    resizable_panel()
+                        .size_range(any(280.))
+                        .child(match self.changes_view() {
+                            Some(changes) => changes.clone().into_any_element(),
+                            None => div()
+                                .size_full()
+                                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                    this.stop_following(cx);
+                                }))
+                                .child(self.code.clone())
+                                .into_any_element(),
+                        });
                 // Alone it takes all there is.
                 group.child(if shown.chat {
                     code.size(px(layout.code)).fixed()
@@ -1637,6 +1794,32 @@ impl Workspace {
     }
 }
 
+/// Where the recorders keep their copies of files.
+fn copies(state: &Path) -> PathBuf {
+    state.join("copies")
+}
+
+/// A name for the copies of one window.
+fn next_copy() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{next}", std::process::id())
+}
+
+/// Removes the copies of a likhai that ended without doing it.
+pub fn clear_copies(state: &Path) {
+    let Ok(folders) = fs::read_dir(copies(state)) else {
+        return;
+    };
+    let ours = format!("{}-", std::process::id());
+    for folder in folders.flatten() {
+        if !folder.file_name().to_string_lossy().starts_with(&ours) {
+            // One that stays is only a waste of space.
+            _ = fs::remove_dir_all(folder.path());
+        }
+    }
+}
+
 /// Clicks here leave the keyboard where it is.
 fn quiet(element: impl IntoElement) -> impl IntoElement {
     div()
@@ -1670,6 +1853,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_pane))
             .on_action(cx.listener(Self::toggle_chat))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::send_to_chat))
             .on_action(cx.listener(|this, _: &Narrower, window, cx| {

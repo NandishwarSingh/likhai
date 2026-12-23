@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use likhai_review::{Kind, Reach, Recorder, Scope, Touched};
 use tempfile::{TempDir, tempdir};
@@ -22,7 +22,7 @@ impl Project {
         let copies = tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
         let project = Self {
-            recorder: Recorder::new(root, copies.path().join("shadow")),
+            recorder: Recorder::new(root, copies.path().join("shadow"), false),
             folder,
             copies,
         };
@@ -173,7 +173,7 @@ fn an_edit_that_waited_starts_from_what_is_there() {
     recorder.before(CHAT, 2, "no", edit());
     recorder.denied("no");
     project.write("a.txt", "user\n");
-    recorder.end_turn(CHAT);
+    recorder.end_turn(CHAT, 9);
     assert!(project.changes(CHAT, Scope::Message(2)).is_empty());
 }
 
@@ -183,7 +183,7 @@ fn a_stopped_command_still_shows_what_it_did() {
     let recorder = &project.recorder;
     recorder.before(CHAT, 1, "never ends", Reach::Anything);
     project.write("a.txt", "half\n");
-    recorder.end_turn(CHAT);
+    recorder.end_turn(CHAT, 9);
     assert_eq!(project.changes(CHAT, Scope::Chat), ["a.txt Modified"]);
     recorder.forget(CHAT);
     assert!(project.changes(CHAT, Scope::Chat).is_empty());
@@ -213,7 +213,7 @@ fn undoing_and_taking_that_back() {
         .unwrap();
     let text = || fs::read_to_string(&path).unwrap();
     assert_eq!(text(), "1\n2\n3\n4\n5\n6\n7\n8\nnine\n");
-    assert_eq!(recorder.redo(CHAT).unwrap(), [path.clone()]);
+    assert_eq!(recorder.redo(CHAT).unwrap(), std::slice::from_ref(&path));
     assert_eq!(text(), after);
     // An undo isn't a change by whatever runs next.
     recorder
@@ -230,7 +230,31 @@ fn the_copies_go_away() {
     let copies = project.copies.path().join("shadow");
     assert!(copies.exists());
     drop(project.recorder);
-    assert!(!copies.exists());
+    let end = Instant::now() + Duration::from_secs(10);
+    while copies.exists() {
+        assert!(Instant::now() < end, "the copies are still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_folder_nobody_reads_through_still_shows_edits() {
+    let folder = tempdir().unwrap();
+    let copies = tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let recorder = Recorder::new(root.clone(), copies.path().join("shadow"), true);
+    recorder.prepare();
+    recorder.before(CHAT, 1, "command", Reach::Anything);
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    assert!(recorder.after("command").is_empty());
+    // Through a link, as a chat may write it.
+    std::os::unix::fs::symlink(&root, copies.path().join("link")).unwrap();
+    let path = copies.path().join("link/b.txt");
+    recorder.before(CHAT, 1, "edit", Reach::File(path.clone()));
+    fs::write(&path, "b\n").unwrap();
+    assert_eq!(recorder.after("edit")[0].path, root.join("b.txt"));
+    assert!(recorder.is_blind());
+    assert!(!copies.path().join("shadow").exists());
 }
 
 /// Run with `--ignored --nocapture` for the numbers.

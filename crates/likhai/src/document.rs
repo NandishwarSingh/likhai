@@ -173,6 +173,18 @@ impl Document {
         cx.notify();
     }
 
+    /// Puts the cursor at the start of a line and leaves the keyboard where it
+    /// is, which the editor's own way doesn't.
+    pub fn show_line(&mut self, line: u32, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let place = Position::new(line.saturating_sub(1), 0);
+            let offset = editor.text().position_to_offset(&place);
+            editor.set_selected_range(offset..offset, cx);
+        });
+        self.show_cursor = true;
+        cx.notify();
+    }
+
     /// Scrolls to the cursor when it's out of sight, and puts it a third of
     /// the way down, with what's around it in view.
     fn scroll_to_cursor(&self, cx: &mut Context<Self>) {
@@ -330,9 +342,9 @@ impl Document {
 
     /// Something changed on disk. Without unsaved changes the new text just
     /// appears; otherwise the person picks.
-    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let (Some(path), Some(stamp)) = (self.path.clone(), self.stamp) else {
-            return;
+            return Task::ready(());
         };
         let from = path.clone();
         let read = cx.background_executor().spawn(async move {
@@ -360,7 +372,12 @@ impl Document {
             })
             .ok();
         })
-        .detach();
+    }
+
+    /// Puts another text in its place, as one step to undo.
+    pub fn put(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| code::put(editor, text, window, cx));
     }
 
     /// Shows what's on disk. What was here before is one undo away.

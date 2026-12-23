@@ -25,6 +25,8 @@ pub enum CodeEvent {
 
 struct Open {
     document: Entity<Document>,
+    /// Only there because a chat changed it. The next one takes its place.
+    passing: bool,
     _events: Subscription,
     _editor: Subscription,
 }
@@ -44,6 +46,8 @@ pub struct CodePane {
     /// Files still being read, so that asking twice opens one tab.
     loading: Vec<(PathBuf, async_channel::Receiver<()>)>,
     scroll: ScrollHandle,
+    /// The file a chat changed, on its way.
+    following: Option<Task<()>>,
     focus: FocusHandle,
 }
 
@@ -66,6 +70,7 @@ impl CodePane {
             active: 0,
             loading: Vec::new(),
             scroll: ScrollHandle::new(),
+            following: None,
             focus: cx.focus_handle(),
         }
     }
@@ -111,6 +116,7 @@ impl CodePane {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         if let Some(index) = self.position(&path, cx) {
+            self.open[index].passing = false;
             self.switch(index, window, cx);
             self.go_to(index, place, window, cx);
             return Task::ready(true);
@@ -159,6 +165,81 @@ impl CodePane {
         })
     }
 
+    /// Shows a file that a chat just changed, and leaves the keyboard where it
+    /// is.
+    pub fn follow(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read = match self.position(&path, cx) {
+            // The line is one in the new text, so that comes first.
+            Some(index) => {
+                let document = self.open[index].document.clone();
+                let fresh = document.update(cx, |document, cx| document.check_disk(window, cx));
+                cx.background_executor().spawn(async move {
+                    fresh.await;
+                    None
+                })
+            }
+            None => {
+                let from = path.clone();
+                cx.background_executor()
+                    .spawn(async move { save::load(&from).ok() })
+            }
+        };
+        self.following = Some(cx.spawn_in(window, async move |this, cx| {
+            let file = read.await;
+            this.update_in(cx, |this, window, cx| {
+                let index = match (this.position(&path, cx), file) {
+                    (Some(index), _) => {
+                        this.show(index, cx);
+                        index
+                    }
+                    (None, Some(file)) => {
+                        let document = cx.new(|cx| Document::open(path, file, window, cx));
+                        this.put_in_passing(document, cx)
+                    }
+                    // Gone again, or not text. Nobody asked for it.
+                    (None, None) => return,
+                };
+                let document = this.open[index].document.clone();
+                document.update(cx, |document, cx| document.show_line(line, cx));
+            })
+            .ok();
+        }));
+    }
+
+    fn put_in_passing(&mut self, document: Entity<Document>, cx: &mut Context<Self>) -> usize {
+        let before = self.open.iter().position(|open| open.passing);
+        let spare = before.filter(|index| !self.open[*index].document.read(cx).has_changes());
+        let index = match spare {
+            Some(index) => {
+                self.open.remove(index);
+                index
+            }
+            None if self.open.is_empty() => 0,
+            None => self.active + 1,
+        };
+        self.insert(index, document, true, cx);
+        self.show(index, cx);
+        cx.emit(CodeEvent::Changed);
+        index
+    }
+
+    /// The person took an interest in the file in front, so it stays.
+    pub fn keep(&mut self, cx: &mut Context<Self>) {
+        self.following = None;
+        if let Some(open) = self.open.get_mut(self.active)
+            && open.passing
+        {
+            open.passing = false;
+            cx.notify();
+        }
+    }
+
     fn go_to(&self, index: usize, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(line), Some(open)) = (place.line, self.open.get(index)) {
             let column = place.column.unwrap_or(1);
@@ -191,6 +272,19 @@ impl CodePane {
             }
             _ => self.active + 1,
         };
+        self.insert(index, document, false, cx);
+        self.switch(index, window, cx);
+        cx.emit(CodeEvent::Changed);
+        index
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
+        document: Entity<Document>,
+        passing: bool,
+        cx: &mut Context<Self>,
+    ) {
         let events = cx.subscribe(&document, |_, document, event, cx| {
             match event {
                 DocumentEvent::Changed => {}
@@ -209,23 +303,24 @@ impl CodePane {
             index,
             Open {
                 document,
+                passing,
                 _events: events,
                 _editor: editor,
             },
         );
-        self.switch(index, window, cx);
-        cx.emit(CodeEvent::Changed);
-        index
     }
 
     pub fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_empty() {
-            self.active = 0;
-        } else {
-            self.active = index.min(self.open.len() - 1);
-            self.scroll.scroll_to_item(self.active);
+        self.show(index, cx);
+        if !self.open.is_empty() {
             window.focus(&self.focus_handle(cx), cx);
         }
+    }
+
+    /// Brings a file to the front without the keyboard.
+    fn show(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.active = index.min(self.open.len().saturating_sub(1));
+        self.scroll.scroll_to_item(self.active);
         cx.emit(CodeEvent::Switched);
         cx.notify();
     }
@@ -449,7 +544,7 @@ impl CodePane {
                 let path = document.path();
                 // A folder stands for everything in it.
                 if path.is_some_and(|path| paths.iter().any(|changed| path.starts_with(changed))) {
-                    document.check_disk(window, cx);
+                    document.check_disk(window, cx).detach();
                 }
             });
         }

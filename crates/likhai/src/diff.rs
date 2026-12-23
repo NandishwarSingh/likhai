@@ -168,6 +168,59 @@ impl Diff {
         self.items.iter().position(is_it)
     }
 
+    /// The next file or piece that can be chosen.
+    pub fn step(&self, from: usize, forward: bool) -> Option<usize> {
+        let starts = |index: &usize| match &self.items[*index] {
+            Item::File(_) => true,
+            Item::Lines { lines, .. } => lines.start == 0,
+        };
+        if forward {
+            (from + 1..self.items.len()).find(starts)
+        } else {
+            (0..from.min(self.items.len())).rev().find(starts)
+        }
+    }
+
+    /// The file a part belongs to.
+    pub fn file_at(&self, part: usize) -> Option<usize> {
+        self.items.get(part).map(|item| match item {
+            Item::File(file) | Item::Lines { file, .. } => *file,
+        })
+    }
+
+    /// What it means to open a part, at the first line that's different.
+    pub fn open_at(&self, part: usize) -> Option<Act> {
+        let path = |file: &usize| self.files[*file].path.clone();
+        Some(match self.items.get(part)? {
+            Item::File(file) => Act::Open {
+                path: path(file),
+                line: None,
+            },
+            Item::Lines { file, piece, .. } => {
+                let mut lines = self.files[*file].pieces[*piece].lines.iter();
+                let first = lines.find(|line| line.kind != LineKind::Same);
+                Act::Open {
+                    path: path(file),
+                    line: first.and_then(|line| line.new.or(line.old)),
+                }
+            }
+        })
+    }
+
+    pub fn undo_at(&self, part: usize) -> Option<Act> {
+        match self.items.get(part)? {
+            Item::File(file) => {
+                let file = &self.files[*file];
+                file.can_undo.then(|| Act::UndoFile(file.path.clone()))
+            }
+            Item::Lines { file, piece, .. } => {
+                let file = &self.files[*file];
+                let id = file.pieces[*piece].id?;
+                Some(Act::UndoPiece(file.path.clone(), id))
+            }
+        }
+    }
+
     /// `17 files, +301 -12`.
     pub fn summary(&self) -> String {
         let count = self.files.len();
@@ -177,17 +230,17 @@ impl Diff {
         format!("{count} {files}, +{added} -{removed}")
     }
 
-    pub fn draw(&self, part: usize, on_act: &OnAct, cx: &App) -> AnyElement {
+    pub fn draw(&self, part: usize, chosen: bool, on_act: &OnAct, cx: &App) -> AnyElement {
         match self.items.get(part) {
-            Some(Item::File(index)) => self.draw_file(*index, on_act, cx),
+            Some(Item::File(index)) => self.draw_file(*index, chosen, on_act, cx),
             Some(Item::Lines { file, piece, lines }) => {
-                self.draw_lines(*file, *piece, lines.clone(), on_act, cx)
+                self.draw_lines(*file, *piece, lines.clone(), chosen, on_act, cx)
             }
             None => div().into_any_element(),
         }
     }
 
-    fn draw_file(&self, index: usize, on_act: &OnAct, cx: &App) -> AnyElement {
+    fn draw_file(&self, index: usize, chosen: bool, on_act: &OnAct, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let file = &self.files[index];
@@ -204,7 +257,11 @@ impl Diff {
             .gap_2()
             .border_t_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
+            .bg(if chosen {
+                theme.list_active
+            } else {
+                theme.secondary
+            })
             .text_sm()
             .child(
                 Button::new(("fold", index))
@@ -279,6 +336,7 @@ impl Diff {
         file: usize,
         piece: usize,
         lines: Range<usize>,
+        chosen: bool,
         on_act: &OnAct,
         cx: &App,
     ) -> AnyElement {
@@ -306,6 +364,7 @@ impl Diff {
             .when(first == 0 && piece > 0, |part| {
                 part.border_t_1().border_color(theme.border)
             })
+            .when(chosen, |part| part.bg(theme.list_active))
             .font_family(theme.mono_font_family.clone())
             .text_xs()
             .line_height(px(18.))
@@ -350,8 +409,11 @@ impl Diff {
                         .absolute()
                         .top_1()
                         .right_2()
-                        .invisible()
-                        .group_hover("piece", |button| button.visible())
+                        .when(!chosen, |button| {
+                            button
+                                .invisible()
+                                .group_hover("piece", |button| button.visible())
+                        })
                         .child(Button::new("undo piece").xsmall().label("Undo").on_click(
                             move |_, window, cx| {
                                 cx.stop_propagation();
@@ -366,7 +428,7 @@ impl Diff {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{Diff, File, Line, LineKind, Piece};
 
@@ -392,6 +454,15 @@ mod tests {
         assert_eq!(diff.len(), 1 + 3 + 1 + 1);
         assert_eq!(diff.part_of(Path::new("b")), Some(4));
         assert_eq!(diff.summary(), "2 files, +96 -0");
+        // The keyboard goes from piece to piece, not through every part.
+        assert_eq!(diff.step(0, true), Some(1));
+        assert_eq!(diff.step(1, true), Some(4));
+        assert_eq!(diff.step(4, false), Some(1));
+        assert_eq!(diff.step(5, true), None);
+        assert_eq!(
+            diff.undo_at(1),
+            Some(super::Act::UndoPiece(PathBuf::from("a"), 1))
+        );
         diff.fold(0);
         assert_eq!(diff.len(), 3);
         // It stays folded when another file comes before it.

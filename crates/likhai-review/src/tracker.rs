@@ -308,6 +308,11 @@ impl Tracker {
         Ok(step.entries.into_iter().map(|entry| entry.path).collect())
     }
 
+    /// How many undos can still be taken back.
+    pub fn undone(&self) -> usize {
+        self.position
+    }
+
     /// Applies an undo, and forgets the undos a redo has already taken back.
     fn write_step(&mut self, step: Step) -> Result<()> {
         for entry in &step.entries {

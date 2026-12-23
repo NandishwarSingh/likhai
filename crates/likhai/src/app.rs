@@ -14,9 +14,10 @@ use crate::boss::Programs;
 use crate::code_pane::Place;
 use crate::keymap::{CloseWindow, NewWindow, OpenFolder, Quit};
 use crate::state::{Project, Settings};
-use crate::workspace::{Folder, Workspace};
+use crate::workspace::{self, Folder, Workspace};
 use crate::{
-    chat, composer, files, keymap, menus, picker, syntax, task_view, tasks_view, terminal, theme,
+    changes_view, chat, composer, files, keymap, menus, picker, syntax, task_view, tasks_view,
+    terminal, theme,
 };
 
 /// How long the app stays when nobody asks it for a window. The command that
@@ -59,7 +60,12 @@ pub fn init(state: PathBuf, programs: Programs, cx: &mut App) {
     chat::bind(cx);
     tasks_view::bind(cx);
     task_view::bind(cx);
+    changes_view::bind(cx);
     menus::install(cx);
+    let old = state.clone();
+    cx.background_executor()
+        .spawn(async move { workspace::clear_copies(&old) })
+        .detach();
     cx.set_global(Windows {
         state,
         programs,

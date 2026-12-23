@@ -61,7 +61,8 @@ impl Open {
 
     fn check_disk(&self, cx: &mut VisualTestContext) {
         self.document
-            .update_in(cx, |document, window, cx| document.check_disk(window, cx));
+            .update_in(cx, |document, window, cx| document.check_disk(window, cx))
+            .detach();
         cx.run_until_parked();
     }
 }

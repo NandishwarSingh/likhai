@@ -4,6 +4,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::button::Button;
@@ -12,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_agentnet::{ToolOutput, ToolStatus, clean, describe_tool, keep_end};
 use likhai_chat::{Answer, Event, HistoryEntry, Session, load_session, sessions_folder};
+use likhai_review::{Recorder, Scope, Touched};
 use serde_json::Value;
 
 use crate::ask::{Ask, Decision, Pick, Questions, file_of};
@@ -19,8 +22,9 @@ use crate::boss::Programs;
 use crate::composer::{Composer, ComposerEvent};
 use crate::files::DraggedFile;
 use crate::message::{note, take_apart};
+use crate::review::Watch;
 use crate::state;
-use crate::transcript::{Tool, Transcript, TranscriptEvent, tool_name};
+use crate::transcript::{Count, Row, Tool, Transcript, TranscriptEvent, tool_name};
 
 const WIDTH: Pixels = px(780.);
 const MAX_NAME: usize = 48;
@@ -36,9 +40,17 @@ pub struct Setting {
     /// likhai's own folder.
     pub state: PathBuf,
     pub programs: Programs,
+    /// Knows what each chat changed.
+    pub recorder: Arc<Recorder>,
 }
 
 pub enum ChatEvent {
+    /// The person sent a message.
+    Sent,
+    /// A tool just changed these places.
+    Touched(Vec<Touched>),
+    /// What one of its replies changed, to look through.
+    ShowChanges(u64),
     /// Its name, what it does or what it waits for is different now.
     Changed,
     /// It's done with a reply, or asks for something.
@@ -83,9 +95,12 @@ pub struct Chat {
     session: Option<String>,
     process: Option<likhai_chat::Chat>,
     listening: Option<Task<()>>,
+    touching: Option<Task<()>>,
     transcript: Entity<Transcript>,
     composer: Entity<Composer>,
     working: Option<Instant>,
+    /// Counts the replies, also for the tools that run in them.
+    reply: Arc<AtomicU64>,
     stopping: Option<Task<()>>,
     asks: VecDeque<Ask>,
     /// The agentNet tasks it queued.
@@ -124,7 +139,13 @@ impl Chat {
         let transcript = cx.new(|cx| Transcript::new(&root, cx));
         let composer =
             cx.new(|cx| Composer::new(&root, "Message agentNet", &saved.draft, window, cx));
+        let (recorder, key) = (setting.recorder.clone(), cx.entity_id().as_u64());
         let subscriptions = vec![
+            cx.on_release(move |_, cx| {
+                cx.background_executor()
+                    .spawn(async move { recorder.forget(key) })
+                    .detach();
+            }),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -135,11 +156,13 @@ impl Chat {
                 },
             ),
             cx.subscribe(&transcript, |_, _, event, cx| {
-                let TranscriptEvent::OpenFile { path, line, column } = event;
-                cx.emit(ChatEvent::OpenFile {
-                    path: path.clone(),
-                    line: *line,
-                    column: *column,
+                cx.emit(match event {
+                    TranscriptEvent::OpenFile { path, line, column } => ChatEvent::OpenFile {
+                        path: path.clone(),
+                        line: *line,
+                        column: *column,
+                    },
+                    TranscriptEvent::ShowChanges(reply) => ChatEvent::ShowChanges(*reply),
                 });
             }),
         ];
@@ -154,9 +177,11 @@ impl Chat {
             session: None,
             process: None,
             listening: None,
+            touching: None,
             transcript,
             composer,
             working: None,
+            reply: Arc::default(),
             stopping: None,
             asks: VecDeque::new(),
             tasks: saved.tasks,
@@ -342,7 +367,7 @@ impl Chat {
         let options = setting
             .programs
             .options(&setting.root, &setting.state, self.session.clone());
-        let options = match options {
+        let mut options = match options {
             Ok(Some(options)) => options,
             Ok(None) => {
                 self.problem = Some(Problem::NoClaude);
@@ -354,6 +379,17 @@ impl Chat {
                 return false;
             }
         };
+        let recorder = setting.recorder.clone();
+        let (touch, touched) = async_channel::unbounded();
+        options.tools = Some(Arc::new(Watch {
+            recorder: recorder.clone(),
+            chat: self.key(cx),
+            message: self.reply.clone(),
+            tell: touch,
+        }));
+        cx.background_executor()
+            .spawn(async move { recorder.prepare() })
+            .detach();
         let (tell, told) = async_channel::unbounded();
         let started = likhai_chat::Chat::start(&options, move |event| {
             // Fails once the chat is closed.
@@ -368,6 +404,14 @@ impl Chat {
         }
         self.problem = None;
         cx.emit(ChatEvent::Starting);
+        self.touching = Some(cx.spawn(async move |this, cx| {
+            while let Ok(places) = touched.recv().await {
+                let told = this.update(cx, |_, cx| cx.emit(ChatEvent::Touched(places)));
+                if told.is_err() {
+                    return;
+                }
+            }
+        }));
         self.listening = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = told.recv().await {
                 // Everything there is at once, so a fast reply draws once a
@@ -424,10 +468,11 @@ impl Chat {
         self.transcript.update(cx, |all, cx| {
             all.sent(message.typed, message.names, cx);
         });
+        self.begin(cx);
         if let Some(process) = &self.process {
             process.send(&text, &message.images);
         }
-        self.begin(cx);
+        cx.emit(ChatEvent::Sent);
     }
 
     /// Passes on what happened with one of its tasks. When likhai was closed
@@ -443,15 +488,16 @@ impl Chat {
             cx.emit(ChatEvent::Changed);
             return;
         }
+        self.begin(cx);
         if let Some(process) = &self.process {
             process.send(&format!("{FROM_AGENTNET}{news}"), &[]);
         }
-        self.begin(cx);
     }
 
     fn begin(&mut self, cx: &mut Context<Self>) {
         if self.working.is_none() {
             self.working = Some(Instant::now());
+            self.reply.fetch_add(1, Ordering::Relaxed);
             // Only counts seconds while there's something to count.
             self.clock = Some(cx.spawn(async move |this, cx| {
                 loop {
@@ -470,6 +516,9 @@ impl Chat {
 
     fn end(&mut self, cx: &mut Context<Self>) {
         let was_working = self.working.take().is_some();
+        if was_working {
+            self.count(self.reply(), true, cx);
+        }
         self.clock = None;
         self.stopping = None;
         self.asks.clear();
@@ -481,6 +530,61 @@ impl Chat {
             cx.emit(ChatEvent::NeedsYou);
         }
         cx.notify();
+    }
+
+    /// What this chat is to the recorder.
+    fn key(&self, cx: &Context<Self>) -> u64 {
+        cx.entity_id().as_u64()
+    }
+
+    /// The number of the last reply.
+    pub fn reply(&self) -> u64 {
+        self.reply.load(Ordering::Relaxed)
+    }
+
+    pub fn recorder(&self) -> &Arc<Recorder> {
+        &self.setting.recorder
+    }
+
+    /// Says under a reply how much it changed.
+    fn count(&self, reply: u64, ended: bool, cx: &mut Context<Self>) {
+        let (recorder, key) = (self.setting.recorder.clone(), self.key(cx));
+        let counting = cx.background_executor().spawn(async move {
+            if ended {
+                recorder.end_turn(key, reply);
+            }
+            let changes = recorder.changes(key, Scope::Message(reply));
+            let hunks = || changes.iter().flat_map(|change| &change.hunks);
+            Count {
+                files: changes.len(),
+                added: hunks().map(|hunk| hunk.new_lines.len()).sum(),
+                removed: hunks().map(|hunk| hunk.old_lines.len()).sum(),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let count = counting.await;
+            this.update(cx, |this, cx| {
+                this.transcript
+                    .update(cx, |all, cx| all.changes(reply, count, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Some changes were undone, so the numbers are different.
+    pub fn count_again(&self, cx: &mut Context<Self>) {
+        let rows = self.transcript.read(cx).rows();
+        let replies: Vec<u64> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Changes { reply, .. } => Some(*reply),
+                _ => None,
+            })
+            .collect();
+        for reply in replies {
+            self.count(reply, false, cx);
+        }
     }
 
     fn show_busy(&self, cx: &mut Context<Self>) {

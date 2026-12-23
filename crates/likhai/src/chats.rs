@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_chat::Session;
+use likhai_review::Touched;
 
 use crate::chat::{Chat, ChatEvent, Mark, Setting, ago};
 use crate::confirm::confirm;
@@ -22,6 +23,11 @@ use crate::{state, tabs};
 const ROW: Pixels = px(24.);
 
 pub enum ChatsEvent {
+    /// The one in front got a message.
+    Sent,
+    /// A tool of a chat just changed these places.
+    Touched(Entity<Chat>, Vec<Touched>),
+    ShowChanges(u64),
     /// Another one is in front.
     Switched,
     /// Something worth writing down is different.
@@ -164,6 +170,11 @@ impl Chats {
     fn on_chat(&mut self, chat: Entity<Chat>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
             ChatEvent::Changed => cx.emit(ChatsEvent::Changed),
+            ChatEvent::Sent => cx.emit(ChatsEvent::Sent),
+            ChatEvent::Touched(places) => {
+                cx.emit(ChatsEvent::Touched(chat, places.clone()));
+            }
+            ChatEvent::ShowChanges(reply) => cx.emit(ChatsEvent::ShowChanges(*reply)),
             ChatEvent::NeedsYou => {
                 if self.in_front && *self.active() == chat {
                     chat.update(cx, |chat, cx| chat.seen(cx));

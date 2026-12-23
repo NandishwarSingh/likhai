@@ -75,6 +75,14 @@ pub struct Tool {
     pub file: Option<PathBuf>,
 }
 
+/// How much a reply changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Count {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
 pub enum Row {
     /// What the person wrote, and the names of what they sent along.
     Sent {
@@ -84,6 +92,11 @@ pub enum Row {
     Text(Markdown),
     Thinking(Markdown),
     Tool(Tool),
+    /// The files that one reply changed.
+    Changes {
+        reply: u64,
+        count: Count,
+    },
     /// Something likhai says about the conversation.
     Note {
         text: SharedString,
@@ -97,6 +110,8 @@ pub enum TranscriptEvent {
         line: Option<u32>,
         column: Option<u32>,
     },
+    /// What a reply changed, to look through.
+    ShowChanges(u64),
 }
 
 pub struct Transcript {
@@ -201,6 +216,18 @@ impl Transcript {
     pub fn note(&mut self, text: impl Into<SharedString>, bad: bool, cx: &mut Context<Self>) {
         let text = text.into();
         self.push(Row::Note { text, bad }, cx);
+    }
+
+    /// How much a reply changed, said once and again after some of it was
+    /// undone.
+    pub fn changes(&mut self, reply: u64, count: Count, cx: &mut Context<Self>) {
+        let is_it = |row: &Row| matches!(row, Row::Changes { reply: there, .. } if *there == reply);
+        if let Some(index) = self.rows.iter().rposition(is_it) {
+            self.rows[index] = Row::Changes { reply, count };
+            cx.notify();
+        } else if count.files > 0 {
+            self.push(Row::Changes { reply, count }, cx);
+        }
     }
 
     /// More of the text that is being written.
@@ -566,6 +593,41 @@ impl Transcript {
                     .into_any_element()
             }
             Row::Tool(tool) => self.draw_tool(index, tool, cx),
+            Row::Changes { reply, count } => {
+                let reply = *reply;
+                let hover = theme.list_hover;
+                let files = match count.files {
+                    0 => "Every change is undone".to_owned(),
+                    1 => "1 file changed".to_owned(),
+                    files => format!("{files} files changed"),
+                };
+                h_flex()
+                    .id(("changes", index))
+                    .h(px(32.))
+                    .px_3()
+                    .gap_3()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(move |line| line.bg(hover))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(TranscriptEvent::ShowChanges(reply));
+                    }))
+                    .child(files)
+                    .when(count.added > 0, |line| {
+                        let added = format!("+{}", count.added);
+                        line.child(div().text_color(theme.success).child(added))
+                    })
+                    .when(count.removed > 0, |line| {
+                        let removed = format!("-{}", count.removed);
+                        line.child(div().text_color(theme.danger).child(removed))
+                    })
+                    .child(div().flex_1())
+                    .child(div().text_color(muted).child("Review"))
+                    .into_any_element()
+            }
             Row::Note { text, bad } => div()
                 .text_sm()
                 .text_color(if *bad { theme.danger } else { muted })

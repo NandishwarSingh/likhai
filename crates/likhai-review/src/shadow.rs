@@ -79,15 +79,16 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    /// Nothing is read or written before the first [`Shadow::refresh`].
-    pub fn new(root: PathBuf, folder: PathBuf) -> Self {
+    /// Nothing is read or written before the first [`Shadow::refresh`], and
+    /// never when it's `blind`.
+    pub fn new(root: PathBuf, folder: PathBuf, blind: bool) -> Self {
         Self {
             root,
             folder,
             kept: HashMap::new(),
             names: AtomicU64::new(0),
             looked: None,
-            too_many: false,
+            too_many: blind,
         }
     }
 
@@ -103,13 +104,12 @@ impl Shadow {
             return Vec::new();
         }
         let now = file_time(&self.folder);
-        let files = likhai_files::listing::list(&self.root);
-        if files.len() > MAX_FILES {
+        let Some(files) = likhai_files::listing::list(&self.root, MAX_FILES) else {
             self.too_many = true;
             self.kept.clear();
             _ = fs::remove_dir_all(&self.folder);
             return Vec::new();
-        }
+        };
         let mut changed = Vec::new();
         let mut to_copy = Vec::new();
         let mut there = HashSet::with_capacity(files.len());
@@ -235,7 +235,9 @@ impl Shadow {
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.looked.is_some() {
-            _ = fs::remove_dir_all(&self.folder);
+            // Thousands of files take a moment, and nobody has to wait.
+            let folder = std::mem::take(&mut self.folder);
+            thread::spawn(move || fs::remove_dir_all(folder));
         }
     }
 }

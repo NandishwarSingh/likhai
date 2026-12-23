@@ -78,7 +78,9 @@ impl AgentView {
                 }
             }),
             cx.subscribe(&transcript, |_, _, event, cx| {
-                let TranscriptEvent::OpenFile { path, line, column } = event;
+                let TranscriptEvent::OpenFile { path, line, column } = event else {
+                    return;
+                };
                 cx.emit(AgentViewEvent::OpenFile {
                     path: path.clone(),
                     line: *line,

@@ -24,6 +24,7 @@ likhai-agentnet.workspace = true
 likhai-chat.workspace = true
 likhai-cli.workspace = true
 likhai-files.workspace = true
+likhai-review.workspace = true
 likhai-term.workspace = true
 regex.workspace = true
 serde.workspace = true

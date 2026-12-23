@@ -4171,6 +4171,7 @@ dependencies = [
  "likhai-chat",
  "likhai-cli",
  "likhai-files",
+ "likhai-review",
  "likhai-term",
  "regex",
  "rusqlite",

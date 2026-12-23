@@ -35,6 +35,8 @@ actions!(
         ToggleChat,
         /// The tasks and agents in place of the chat, again for the chat.
         ToggleAgents,
+        /// What the chat changed in the files, again for the code.
+        ToggleChanges,
         /// From a task to all of them, and from there to the chat.
         Back,
         /// Puts the selected code, or the whole file, with the next message.
@@ -63,6 +65,7 @@ pub enum Place {
     Files,
     Terminal,
     Agents,
+    Changes,
 }
 
 /// The few keys worth showing all the time at the bottom of the window.
@@ -86,6 +89,7 @@ pub fn short_hints(place: Place) -> &'static [(&'static str, &'static str)] {
             ("Shift+Enter", "new line"),
             ("Esc", "stop"),
             ("Cmd+Shift+A", "attach"),
+            ("Cmd+Alt+C", "changes"),
             ("^N", "new chat"),
             ("^PgUp ^PgDn", "switch"),
             ("^O", "open a file"),
@@ -115,6 +119,16 @@ pub fn short_hints(place: Place) -> &'static [(&'static str, &'static str)] {
             ("Up Down", "choose or scroll"),
             ("Enter", "open or send"),
             ("^]", "code"),
+            ("F1", "all keys"),
+        ],
+        Place::Changes => &[
+            ("Up Down", "choose"),
+            ("Enter", "open"),
+            ("Delete", "undo"),
+            ("Cmd+Z", "take back"),
+            ("Space", "fold"),
+            ("Tab", "reply or whole chat"),
+            ("Esc", "close"),
             ("F1", "all keys"),
         ],
         Place::Everywhere => &[
@@ -160,6 +174,7 @@ pub const HINTS: &[Hint] = &[
     hint("Cmd+Shift+W", "close the window", Place::Everywhere),
     hint("Cmd+Alt+B", "fold the chat", Place::Everywhere),
     hint("Cmd+Alt+A", "agents and tasks", Place::Everywhere),
+    hint("Cmd+Alt+C", "what the chat changed", Place::Everywhere),
     hint(
         "Cmd+Alt+arrows",
         "make this pane larger or smaller",
@@ -175,6 +190,11 @@ pub const HINTS: &[Hint] = &[
     hint("Enter", "open the task", Place::Agents),
     hint("Backspace", "cancel the task", Place::Agents),
     hint("Esc", "back to the tasks or the chat", Place::Agents),
+    hint("Up / Down", "choose a file or a piece", Place::Changes),
+    hint("Delete", "undo the file or the piece", Place::Changes),
+    hint("Cmd+Z", "take the last undo back", Place::Changes),
+    hint("Enter", "open the file there", Place::Changes),
+    hint("Tab", "one reply or the whole chat", Place::Changes),
     hint("Cmd+L", "selected code to the chat", Place::Code),
     hint("Ctrl+S", "save", Place::Code),
     hint("Ctrl+W", "save as", Place::Code),
@@ -239,6 +259,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-]", SwitchPane, Some("Workspace")),
         KeyBinding::new("cmd-alt-b", ToggleChat, Some("Workspace")),
         KeyBinding::new("cmd-alt-a", ToggleAgents, Some("Workspace")),
+        KeyBinding::new("cmd-alt-c", ToggleChanges, Some("Workspace")),
         KeyBinding::new("escape", Back, Some("Agent || Task || Tasks")),
         KeyBinding::new("cmd-l", SendToChat, NOT_TERMINAL),
         KeyBinding::new("cmd-l", SendToChat, CODE),

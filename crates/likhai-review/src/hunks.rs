@@ -24,6 +24,18 @@ pub struct Hunk {
     around: Around,
 }
 
+impl Hunk {
+    /// The new text's lines right above the piece, nearest first.
+    pub fn above(&self) -> &[String] {
+        &self.around.new_before
+    }
+
+    /// The new text's lines right below it.
+    pub fn below(&self) -> &[String] {
+        &self.around.new_after
+    }
+}
+
 /// The lines next to a piece, nearest first, on both sides of the change. A
 /// neighbour that was put back reads like the old text again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
