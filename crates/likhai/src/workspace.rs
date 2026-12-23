@@ -1542,7 +1542,8 @@ impl Workspace {
             At::Elsewhere => keymap::Place::Everywhere,
         });
         let code = self.code.read(cx);
-        let document = code.active().map(|document| document.read(cx));
+        let document = code.active().filter(|_| !self.reviewing);
+        let document = document.map(|document| document.read(cx));
         h_flex()
             .h(px(26.))
             .flex_none()
