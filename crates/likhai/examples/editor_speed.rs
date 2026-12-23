@@ -149,7 +149,7 @@ async fn run(
     let letters = "abcdefghijklmnopqrstuvwxyz_ ";
     while times.len() < keys {
         // Somewhere else in the file every 40 keys, as when jumping around.
-        if times.len() % 40 == 0 {
+        if times.len().is_multiple_of(40) {
             let line = random.below(lines);
             window.update(cx, |_, window, cx| {
                 editor.update(cx, |e, cx| {
@@ -217,7 +217,7 @@ async fn run(
         };
         let took = window.update(cx, |_, window, cx| press(&key, window, cx))?;
         times.push((took, kind));
-        if times.len() % 20 == 0 {
+        if times.len().is_multiple_of(20) {
             // Room for the background parse, as between real keys.
             cx.background_executor()
                 .timer(Duration::from_millis(30))

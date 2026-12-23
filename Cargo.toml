@@ -80,6 +80,11 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Without debug info Ghostty's core is built optimised. A debug build of it
+# takes seconds over what should take milliseconds.
+[profile.dev.package.libghostty-vt-sys]
+debug = false
+
 [profile.release]
 strip = "symbols"
 lto = "thin"
