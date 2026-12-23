@@ -1,0 +1,18 @@
+[package]
+name = "likhai-review"
+description = "Tracks what a chat changed, shows it as pieces and undoes them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

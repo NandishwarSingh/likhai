@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/likhai"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NandishwarSingh/likhai"
+
+[workspace.dependencies]
+# GPUI is before 1.0, so the UI crates are pinned to exact versions.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+# Builds Ghostty's terminal core from source, so zig 0.17 has to be on PATH.
+libghostty-vt = "=0.2.2"
+
+likhai-agentnet = { path = "crates/likhai-agentnet" }
+likhai-chat = { path = "crates/likhai-chat" }
+likhai-commands = { path = "crates/likhai-commands" }
+likhai-files = { path = "crates/likhai-files" }
+likhai-lsp = { path = "crates/likhai-lsp" }
+likhai-review = { path = "crates/likhai-review" }
+likhai-term = { path = "crates/likhai-term" }
+
+anyhow = "1"
+ignore = "0.4"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+notify = "8"
+nucleo-matcher = "0.3"
+portable-pty = "0.9"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+tempfile = "3"
+trash = "5"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# Drawing and parsing are too slow to judge without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

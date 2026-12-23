@@ -64,10 +64,10 @@ Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
 
 | Step | What | Done when | Status | Area | Owner |
 |---|---|---|---|---|---|
-| A1 | Rust project that opens an empty window | `cargo run` opens a GPUI window, gpui and gpui-component are pinned to exact versions, and CI builds and tests every push | todo | infra | |
+| A1 | Rust project that opens an empty window | `cargo run` opens a GPUI window, gpui and gpui-component are pinned to exact versions, and CI builds and tests every push | doing | infra | |
 | A2 | Try GPUI Kit's editor on a 200,000-line file with nano keys | 1,000 scripted keystrokes give a saved file identical to the expected one, key to finished frame is under 8 ms at p99, and memory stays under 200 MB. If not, we write our own editor view on GPUI | todo | editor | |
 | A3 | Draw a terminal pane with libghostty-vt inside GPUI | vim, htop and a Claude session survive resize, scrollback, a 200-line paste and Ctrl+C with nothing garbled. If not, use alacritty_terminal | todo | terminal | |
-| A4 | Run agentNet's boss without a terminal, from our own process | A script sends three messages and gets streamed replies, allows one permission and denies another, queues an agentNet task and hears its result, then picks up the same chat after being killed | todo | chat | |
+| A4 | Run agentNet's boss without a terminal, from our own process | A script sends three messages and gets streamed replies, allows one permission and denies another, queues an agentNet task and hears its result, then picks up the same chat after being killed | doing | chat | |
 | A5 | Measure start time and idle use | Cold start to first frame is under 200 ms over 20 runs, and CPU is 0% over a quiet minute | todo | speed | |
 | A6 | Use the terminal pane and the chat for real | 30 minutes of normal work in both, with every problem listed on this issue | todo | chat, terminal | owner |
 

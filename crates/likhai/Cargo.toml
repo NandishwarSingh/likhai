@@ -1,0 +1,15 @@
+[package]
+name = "likhai"
+description = "A native Mac code editor with an agentNet chat in the middle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
