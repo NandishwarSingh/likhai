@@ -201,6 +201,12 @@ pub fn apply(root: &Path, patch: &Path) -> Result<(), ApplyError> {
     Job::new(root, patch, Direction::Forward)?.run()
 }
 
+/// Whether an applied patch could be taken back. For a patch that fits the
+/// other way round, this is how to tell that it's applied already.
+pub fn check_back(root: &Path, patch: &Path) -> Result<(), ApplyError> {
+    Job::new(root, patch, Direction::Back)?.check()
+}
+
 /// Takes an applied patch back, by the same rules. Runs
 /// `git apply --reverse`.
 pub fn take_back(root: &Path, patch: &Path) -> Result<(), ApplyError> {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use likhai_chat::{ToolCall, Tools};
 use likhai_review::hunks::Hunk;
-use likhai_review::{FileChange, Kind, Reach, Recorder, Touched};
+use likhai_review::{FileChange, Kind, Patch, PatchFile, PatchKind, Reach, Recorder, Touched};
 use serde_json::Value;
 
 use crate::diff::{File, Line, LineKind, Piece};
@@ -113,6 +113,47 @@ pub fn files(changes: &[FileChange], root: &Path) -> Vec<File> {
         }
     };
     changes.iter().map(file).collect()
+}
+
+/// What an agent sent back. It's put in the project whole or not at all.
+pub fn sent_back(patch: Patch) -> Vec<File> {
+    patch.files.into_iter().map(sent_file).collect()
+}
+
+fn sent_file(file: PatchFile) -> File {
+    let what = match file.kind {
+        PatchKind::New => "new",
+        PatchKind::Deleted => "deleted",
+        PatchKind::Copied => "a copy",
+        PatchKind::ModeOnly => "only its permissions",
+        PatchKind::Changed | PatchKind::Renamed if file.binary => "not text",
+        PatchKind::Changed | PatchKind::Renamed => "",
+    };
+    let pieces = file.hunks.into_iter().map(|hunk| {
+        let mut lines = Vec::with_capacity(hunk.lines.len());
+        for line in hunk.lines {
+            let kind = match line.kind {
+                likhai_review::LineKind::Same => LineKind::Same,
+                likhai_review::LineKind::Added => LineKind::Added,
+                likhai_review::LineKind::Removed => LineKind::Removed,
+            };
+            lines.push(Line::new(kind, trim(&line.text), line.old, line.new));
+            // Without it, two lines that look the same would seem changed.
+            if line.no_newline {
+                lines.push(Line::new(kind, "(no line break at the end)", None, None));
+            }
+        }
+        Piece { id: None, lines }
+    });
+    File {
+        pieces: pieces.collect(),
+        path: file.path,
+        from: file.from,
+        what,
+        added: file.added,
+        removed: file.removed,
+        can_undo: false,
+    }
 }
 
 /// A change that hasn't been made, so there is nothing to undo.

@@ -6,7 +6,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use likhai_review::{ApplyError, Patch, PatchKind, apply, check, take_back};
+use likhai_review::{ApplyError, Patch, PatchKind, apply, check, check_back, take_back};
 use tempfile::TempDir;
 
 /// Every file below a folder: its bytes and whether it can be run.
@@ -227,9 +227,12 @@ fn applies_like_git_and_takes_everything_back() {
     let before = tree(&root);
 
     check(&root, &project.patch()).unwrap();
+    assert!(check_back(&root, &project.patch()).is_err());
     assert_eq!(tree(&root), before, "a check changes nothing");
 
     apply(&root, &project.patch()).unwrap();
+    assert!(check(&root, &project.patch()).is_err());
+    check_back(&root, &project.patch()).unwrap();
     assert_eq!(tree(&root), after);
     assert!(project.git(&["diff", "--cached"]).is_empty());
     assert_eq!(project.git(&["rev-list", "--count", "HEAD"]), b"1\n");

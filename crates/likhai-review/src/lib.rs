@@ -15,7 +15,7 @@ pub mod tracker;
 pub use hunks::{Hunk, UndoError, hunks, undo, undo_in_edited};
 pub use patch::{
     ApplyError, LineKind, Patch, PatchFile, PatchHunk, PatchKind, PatchLine, apply, check,
-    take_back,
+    check_back, take_back,
 };
 pub use recorder::{Reach, Recorder, Touched};
 pub use tracker::{FileChange, Kind, Scope, Tracker, Undone};

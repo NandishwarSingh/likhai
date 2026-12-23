@@ -478,6 +478,9 @@ impl Workspace {
         self.code
             .update(cx, |code, cx| code.changed_on_disk(&paths, window, cx));
         self.refresh_review(cx);
+        if let Some(task) = self.task_view().cloned() {
+            task.update(cx, |task, cx| task.look(cx));
+        }
         let index = self.index.clone();
         cx.background_executor()
             .spawn(async move { lock(&index).update(&paths) })
@@ -921,6 +924,7 @@ impl Workspace {
                             };
                             this.open(path.clone(), place, window, cx).detach();
                         }
+                        TaskViewEvent::Say(text) => this.say(text.clone(), cx),
                     });
                 self.middle = Middle::Task(view);
                 self.middle_events = Some(events);

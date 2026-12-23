@@ -9,9 +9,10 @@ mod world;
 use std::fs;
 use std::time::Duration;
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use likhai::agentnet::{AgentNet, Link};
 use likhai::state::Project;
+use likhai::task_view::Fit;
 use likhai::workspace::Workspace;
 use rusqlite::Connection;
 use world::{World, chat, lines, rows, start, wait, wait_for_row};
@@ -285,4 +286,76 @@ fn tasks_are_chosen_opened_cancelled_and_sent_back(cx: &mut TestAppContext) {
     let chat = chat(&workspace, cx);
     let text = chat.read_with(cx, |chat, cx| chat.composer().read(cx).text(cx));
     assert_eq!(text, "x");
+}
+
+fn git(world: &World, args: &[&str]) -> Vec<u8> {
+    let output = std::process::Command::new("git")
+        .current_dir(world.root())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    output.stdout
+}
+
+#[gpui_kit::test]
+fn what_a_task_changed_goes_in_the_project_and_out_again(cx: &mut TestAppContext) {
+    let world = World::new();
+    let file = world.root().join("a.rs");
+    let read = |name: &str| fs::read_to_string(world.root().join(name)).unwrap_or_default();
+    fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    git(&world, &["init", "-q"]);
+    git(&world, &["add", "-A"]);
+    git(&world, &["commit", "-qm", "start"]);
+    fs::write(&file, "one\n2\nthree\n").unwrap();
+    fs::write(world.root().join("new.rs"), "new\n").unwrap();
+    git(&world, &["add", "-A"]);
+    let diff = git(&world, &["diff", "--cached", "--binary"]);
+    git(&world, &["reset", "-q", "--hard"]);
+
+    let db = world.agentnet();
+    worker(&db, "ada", "ready");
+    task(&db, 1, "done", "ada");
+    db.execute(
+        "UPDATE tasks SET repo = ?1, result = 'Did it', verify = 'passed' WHERE id = 1",
+        [world.root().to_str().unwrap()],
+    )
+    .unwrap();
+    fs::write(world.task_folder(1).join("changes.diff"), diff).unwrap();
+    start(cx);
+    let (workspace, cx) = world.window(cx);
+    wait_net(&workspace, "the task", cx, |net| net.tasks().len() == 1);
+    cx.simulate_keystrokes("cmd-alt-a enter");
+    let view = workspace.read_with(cx, |w, _| w.task_view().cloned().unwrap());
+    let fits = |fit: Fit, cx: &mut VisualTestContext| {
+        wait("git's word", cx, |cx| {
+            view.read_with(cx, |view, _| *view.fit() == fit)
+        });
+        cx.run_until_parked();
+    };
+
+    fits(Fit::Yes, cx);
+    let button = cx.debug_bounds("put in").expect("there is a button");
+    cx.simulate_click(button.center(), Modifiers::default());
+    fits(Fit::In, cx);
+    assert_eq!(read("a.rs"), "one\n2\nthree\n");
+    assert_eq!(read("new.rs"), "new\n");
+    // Nothing is committed or staged for the owner.
+    assert!(git(&world, &["diff", "--cached"]).is_empty());
+
+    cx.simulate_keystrokes("cmd-enter");
+    fits(Fit::Yes, cx);
+    assert_eq!(read("a.rs"), "one\ntwo\nthree\n");
+    assert!(!world.root().join("new.rs").exists());
+
+    // Somebody wrote in the same place since.
+    fs::write(&file, "one\nmine\nthree\n").unwrap();
+    let why = "They don't fit the project as it is now, because of a.rs.";
+    fits(Fit::No(why.into()), cx);
+    assert!(cx.debug_bounds("put in").is_none());
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+    assert_eq!(read("a.rs"), "one\nmine\nthree\n");
 }

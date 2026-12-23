@@ -4,25 +4,39 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextViewState;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_agentnet::{Check, Reader, State, Task as Job, TaskDetails, TaskState, clean};
+use likhai_review::{ApplyError, Patch};
 
 use crate::agentnet::{AgentNet, task_state};
 use crate::agents::{dot, task_color, tell_failure};
 use crate::composer::{Composer, ComposerEvent};
 use crate::diff::{Act, Diff, File, OnAct};
 use crate::emojis;
+use crate::review;
 use crate::tasks_view::{can_cancel, cancel, check_text};
 use crate::transcript::{markdown, open_web};
 
 actions!(
     task,
-    [ScrollUp, ScrollDown, PageUp, PageDown, ToTop, ToBottom]
+    [
+        ScrollUp,
+        ScrollDown,
+        PageUp,
+        PageDown,
+        ToTop,
+        ToBottom,
+        /// Puts the changes in the project, or takes them out again.
+        PutIn
+    ]
 );
 
 pub fn bind(cx: &mut App) {
@@ -37,6 +51,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("space", PageDown, here),
         KeyBinding::new("home", ToTop, here),
         KeyBinding::new("end", ToBottom, here),
+        KeyBinding::new("cmd-enter", PutIn, Some("Task")),
+        KeyBinding::new("cmd-enter", PutIn, Some("Task > Composer > Input")),
     ]);
 }
 
@@ -50,6 +66,45 @@ const WIDTH: Pixels = px(780.);
 pub enum TaskViewEvent {
     Open { path: PathBuf, line: Option<usize> },
     ShowAgent(String),
+    Say(SharedString),
+}
+
+/// Whether the changes can go in the project the way it is now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Fit {
+    #[default]
+    Unknown,
+    Yes,
+    /// They are in it, and can be taken out.
+    In,
+    No(SharedString),
+}
+
+fn fit(repo: &Path, patch: &Path) -> Fit {
+    match likhai_review::check(repo, patch) {
+        Ok(()) => Fit::Yes,
+        Err(_) if likhai_review::check_back(repo, patch).is_ok() => Fit::In,
+        Err(error) => Fit::No(told(&error)),
+    }
+}
+
+/// What went wrong, for the page.
+fn told(error: &ApplyError) -> SharedString {
+    let ApplyError::DoesntFit { files, .. } = error else {
+        return format!("They can't go in: {error}.").into();
+    };
+    let Some(first) = files.first() else {
+        return format!("They can't go in: {error}.").into();
+    };
+    let more = match files.len() {
+        1 => String::new(),
+        count => format!(" and {} more", count - 1),
+    };
+    format!(
+        "They don't fit the project as it is now, because of {}{more}.",
+        first.display()
+    )
+    .into()
 }
 
 /// Everything about the task that has to be read from disk.
@@ -74,6 +129,11 @@ pub struct TaskView {
     diff: Diff,
     /// Why there are no changes to see.
     no_changes: Option<SharedString>,
+    fit: Fit,
+    /// Asks git whether they fit.
+    looking: Option<Task<()>>,
+    /// They are on their way in or out.
+    moving: bool,
     list: ListState,
     composer: Entity<Composer>,
     /// The page itself, when there's nothing to write.
@@ -118,8 +178,12 @@ fn end_of(path: &Path) -> String {
     clean(&String::from_utf8_lossy(&read().unwrap_or_default()))
 }
 
-fn read_changes(_path: &Path) -> Result<Vec<File>> {
-    Ok(Vec::new())
+fn read_changes(path: &Path) -> Result<Vec<File>> {
+    // A task that changed nothing, or that isn't there yet.
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(review::sent_back(Patch::read(path)?))
 }
 
 impl TaskView {
@@ -162,6 +226,9 @@ impl TaskView {
             instructions_open: false,
             diff: Diff::default(),
             no_changes: None,
+            fit: Fit::Unknown,
+            looking: None,
+            moving: false,
             list: ListState::new(ABOVE, ListAlignment::Top, px(600.)),
             composer,
             focus: cx.focus_handle(),
@@ -259,13 +326,99 @@ impl TaskView {
             }
         }
         self.list.reset(ABOVE + self.diff.len());
+        self.look(cx);
         cx.notify();
+    }
+
+    pub fn fit(&self) -> &Fit {
+        &self.fit
+    }
+
+    /// The project the task was for, which may be another than this window's.
+    fn repo(&self) -> &Path {
+        match &self.details {
+            Some(details) => Path::new(&details.task.repo),
+            None => &self.root,
+        }
+    }
+
+    /// Finds out whether the changes fit, also after files changed.
+    pub fn look(&mut self, cx: &mut Context<Self>) {
+        let over = |task: &Job| matches!(task.state, TaskState::Done | TaskState::Failed);
+        if self.diff.is_empty() || self.moving || !self.shown.as_ref().is_some_and(over) {
+            self.looking = None;
+            self.set_fit(Fit::Unknown, cx);
+            return;
+        }
+        let (repo, patch) = (self.repo().to_owned(), self.changes_file(cx));
+        let looking = cx
+            .background_executor()
+            .spawn(async move { fit(&repo, &patch) });
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            let fit = looking.await;
+            this.update(cx, |this, cx| this.set_fit(fit, cx)).ok();
+        }));
+    }
+
+    fn changes_file(&self, cx: &App) -> PathBuf {
+        self.net.read(cx).files(self.id).changes()
+    }
+
+    fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
+        if self.fit != fit {
+            self.fit = fit;
+            self.list.splice(ABOVE - 1..ABOVE, 1);
+            cx.notify();
+        }
+    }
+
+    /// Puts the changes in the project, or takes them out when they are in it.
+    fn put_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = match &self.fit {
+            Fit::Yes => false,
+            Fit::In => true,
+            Fit::Unknown | Fit::No(_) => return,
+        };
+        let (repo, patch) = (self.repo().to_owned(), self.changes_file(cx));
+        let act = if back {
+            likhai_review::take_back
+        } else {
+            likhai_review::apply
+        };
+        self.moving = true;
+        let work = cx
+            .background_executor()
+            .spawn(async move { act(&repo, &patch) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.moving = false;
+                this.look(cx);
+                match result {
+                    Ok(()) => cx.emit(TaskViewEvent::Say(this.moved(back))),
+                    Err(error) => {
+                        window.push_notification(Notification::error(told(&error)), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn moved(&self, back: bool) -> SharedString {
+        let (id, what) = (self.id, self.diff.summary());
+        match back {
+            false => format!("Task {id} is in the project: {what}").into(),
+            true => format!("Task {id} is out of the project again").into(),
+        }
     }
 
     fn act(&mut self, act: Act, cx: &mut Context<Self>) {
         match act {
             Act::Open { path, line } => cx.emit(TaskViewEvent::Open {
-                path: self.root.join(path),
+                path: self.repo().join(path),
                 line,
             }),
             Act::Fold(file) => {
@@ -332,6 +485,7 @@ impl TaskView {
                     .child(worker)
             }))
             .child(div().flex_1())
+            .children(self.draw_move(cx))
             .children(task.filter(|task| can_cancel(task)).map(|_| {
                 Button::new("cancel")
                     .small()
@@ -340,6 +494,53 @@ impl TaskView {
                         cancel(&this.net, id, window, cx);
                     }))
             }))
+    }
+
+    /// The button that puts the changes in the project or takes them out.
+    fn draw_move(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let label = match self.fit {
+            Fit::Yes => "Put in the project",
+            Fit::In => "Take out again",
+            Fit::Unknown | Fit::No(_) => return None,
+        };
+        let failed = |task: &Job| task.check == Check::Failed;
+        // What failed its check can go in, but it isn't what's asked for.
+        let good = self.fit == Fit::Yes && !self.shown.as_ref().is_some_and(failed);
+        Some(
+            Button::new("put in")
+                .debug_selector(|| "put in".into())
+                .small()
+                .label(label)
+                .when(good, |button| button.primary())
+                .disabled(self.moving)
+                .on_click(cx.listener(|this, _, window, cx| this.put_in(window, cx))),
+        )
+    }
+
+    /// How many files, and what git thinks of them.
+    fn draw_changes(&self, muted: Hsla) -> impl IntoElement + use<> {
+        let text = match &self.no_changes {
+            Some(text) => text.clone(),
+            None => self.diff.summary().into(),
+        };
+        let elsewhere = self.repo() != self.root;
+        let line = div().text_sm().text_color(muted);
+        v_flex()
+            .pb_2()
+            .gap_1()
+            .child(line.child(text))
+            .when(elsewhere && !self.diff.is_empty(), |all| {
+                let text = format!("They are for {}.", self.repo().display());
+                all.child(div().text_sm().text_color(muted).child(text))
+            })
+            .when_some(
+                match &self.fit {
+                    Fit::No(why) => Some(why.clone()),
+                    Fit::In => Some("They are in the project.".into()),
+                    Fit::Unknown | Fit::Yes => None,
+                },
+                |all, text| all.child(div().text_sm().child(text)),
+            )
     }
 
     fn draw_part(&self, part: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -443,13 +644,9 @@ impl TaskView {
                             .child(self.output.clone()),
                     )
                 }),
-            _ => v_flex().child(title("Changes")).child(
-                div().pb_2().text_sm().text_color(muted).child(
-                    self.no_changes
-                        .clone()
-                        .unwrap_or_else(|| self.diff.summary().into()),
-                ),
-            ),
+            _ => v_flex()
+                .child(title("Changes"))
+                .child(self.draw_changes(muted)),
         };
         div().px_5().child(body).into_any_element()
     }
@@ -468,6 +665,7 @@ impl Render for TaskView {
             .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll(true, false, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll(false, true, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(true, true, cx)))
+            .on_action(cx.listener(|this, _: &PutIn, window, cx| this.put_in(window, cx)))
             .on_action(cx.listener(|this, _: &ToTop, _, cx| {
                 this.list.scroll_to(ListOffset::default());
                 cx.notify();
