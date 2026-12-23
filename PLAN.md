@@ -7,6 +7,7 @@ Rules for this file:
 - It is the source of truth. Every step is also a GitHub issue; after any change here, run the sync and the issues follow. Never change an issue by hand instead of this file.
 - A step is done only when its "Done when" holds as written, with the evidence in its status. If it holds only in part, its status says which part.
 - Step IDs never change once given. A new step takes the next free number in its phase, wherever it sits in the table; a dropped step stays, marked dropped.
+- Anything a step puts on screen is checked twice before it's done: once with the keyboard alone, once with the mouse alone.
 - The speed budget below is measured at the end of every phase. A phase over budget isn't finished.
 
 ## Speed budget
@@ -34,6 +35,7 @@ Measured on an M5 MacBook Air with 16 GB, release build.
 - 2026-12-24: dark and quiet look, sharp corners, one accent colour, with a light theme too.
 - 2026-12-24: nano's modern keys, and everything works without a mouse.
 - 2026-12-24: Apache-2.0.
+- 2026-12-24: full mouse control too. The keyboard still does everything, and now the mouse does as well, so nothing is keyboard only.
 - 2026-12-24: agentNet has one boss slot, so likhai starts its own chats with agentNet's tools and instructions instead of going through `agentNet up`.
 
 Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
@@ -82,7 +84,7 @@ Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
 
 | Step | What | Done when | Status | Area | Owner |
 |---|---|---|---|---|---|
-| B3 | Window layout: chats, agents and files on the left, chat in the middle, code beside it, terminals at the bottom | Every pane can be reached, resized and folded from the keyboard, and the sizes survive a restart | todo | ui | |
+| B3 | Window layout: chats, agents and files on the left, chat in the middle, code beside it, terminals at the bottom | Every pane can be reached, resized and folded from the keyboard and by dragging or clicking, and the sizes survive a restart | todo | ui | |
 | B4 | Dark and light themes, fonts and the one accent colour | Both themes pass 4.5:1 contrast for text, and the look is approved from screenshots | todo | ui | owner |
 | B5 | File tree | Opens, creates, renames and moves files to the Trash, hides what .gitignore hides, and shows changes made outside likhai within a second | todo | files | |
 | B6 | Tabs that come back | Open files, cursor places and chats return after a restart | todo | files | |
@@ -97,6 +99,9 @@ Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
 | B10 | Open any file by name and search the whole project | On a 50,000-file folder the first results show within 100 ms | todo | files | |
 | B11 | Syntax colours | TypeScript, TSX, HTML, CSS, Rust, Java, Python, JSON, Markdown, C, Go and Zig are coloured, and typing stays inside the budget | todo | editor | |
 | B12 | Terminal tabs | Several terminals per project open and fold with Ctrl+T, and closing one that's still running something asks first | todo | terminal | |
+| B13 | Full mouse control in the code | Click places the cursor, double click takes a word and triple click a line, dragging selects and scrolls past the edge, Shift+click extends, a selection can be dragged to a new place, and right click has cut, copy, paste and the rest | todo | editor, mouse | |
+| B14 | Full mouse control in the window | Pane borders drag, tabs drag to reorder and close with a middle click, files drag between folders with undo, files drop in from Finder, and the tree, tabs, chats and agents each have a right-click menu | todo | ui, mouse | |
+| B15 | Mouse in the terminal panes | vim and htop get clicks and scrolling, plain output can be selected and copied, Shift+drag selects even when a program wants the mouse, and Cmd+click opens a link or a file at its line | todo | terminal, mouse | |
 
 ## Phase C: Chat with agentNet
 
@@ -108,7 +113,7 @@ Not in version 1: extensions, collaboration, a debugger, Windows, Linux.
 | C2 | The chat screen | Replies stream in with formatted text and code, commands and edits fold into one line each, and a 2,000-message chat scrolls inside the budget | todo | chat, ui | |
 | C3 | Permission requests as cards | Allow, always allow and deny work from the keyboard, and nothing runs before an answer | todo | chat | |
 | C4 | Questions with choices | When the boss asks something with options, they show as a list you can pick from or answer in your own words | todo | chat | |
-| C5 | Send files, selected code and images, and stop a reply | Each reaches the boss, and stopping halts the work within a second and keeps the chat usable | todo | chat | |
+| C5 | Send files, selected code and images, and stop a reply | Each reaches the boss by key, by button and by dragging it into the chat, and stopping halts the work within a second and keeps the chat usable | todo | chat | |
 | C6 | Chat history | Old chats are listed per project and carry on where they stopped, also after a restart | todo | chat | |
 
 ### C.2 Several chats
