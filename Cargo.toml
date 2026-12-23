@@ -66,7 +66,8 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # The Mac's Keychain, where the API keys live.
 security-framework = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# GPUI asks for this order too. Said here, a crate tested alone behaves like in the app.
+serde_json = { version = "1", features = ["preserve_order"] }
 similar = "2"
 tempfile = "3"
 # The version the kit parses with, so its grammars can be used here too.

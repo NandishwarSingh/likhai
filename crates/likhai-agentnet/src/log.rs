@@ -992,7 +992,7 @@ mod tests {
             tool(
                 "read",
                 "a.rs",
-                "limit: 5\npath: a.rs",
+                "path: a.rs\nlimit: 5",
                 ToolStatus::Failed,
                 "no such file",
             ),
