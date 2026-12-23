@@ -10,6 +10,12 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Lets a script click, type and take screenshots, for checks.
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow.workspace = true
 gpui-kit.workspace = true
+regex.workspace = true
+tree-sitter.workspace = true

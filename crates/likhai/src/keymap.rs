@@ -1,0 +1,148 @@
+//! nano's modern keys, on top of the editor's own Mac keys.
+//!
+//! Bound after the kit's keys: for the same key in the same place the last
+//! binding wins, so Ctrl+F finds instead of moving right.
+
+use gpui_kit::component::input;
+use gpui_kit::{App, KeyBinding, actions};
+
+actions!(
+    likhai,
+    [
+        /// Saves the file.
+        Save,
+        /// Saves the file under another name.
+        SaveAs,
+        /// Closes the tab.
+        CloseTab,
+        /// Opens a file by name.
+        OpenByName,
+        /// A new file, chat or terminal, depending on where you are.
+        New,
+        FindNext,
+        FindPrevious,
+        /// Starts or ends a selection that the arrow keys extend.
+        ToggleMark,
+        GoToLine,
+        /// Says where the cursor is.
+        ShowPosition,
+        /// Cuts the whole line when nothing is selected.
+        CutLine,
+        ToggleTerminal,
+        ToggleFiles,
+        /// Moves between the chat and the code.
+        SwitchPane,
+        NextTab,
+        PreviousTab,
+        SearchProject,
+        ShowKeys,
+        Quit,
+    ]
+);
+
+/// Where a key works, for the help screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Everywhere,
+    Code,
+}
+
+pub struct Hint {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub place: Place,
+}
+
+const fn hint(key: &'static str, label: &'static str, place: Place) -> Hint {
+    Hint { key, label, place }
+}
+
+/// Every key, as the help screen lists them.
+pub const HINTS: &[Hint] = &[
+    hint("Ctrl+]", "switch between chat and code", Place::Everywhere),
+    hint(
+        "Ctrl+N",
+        "new file, chat or terminal, depending on where you are",
+        Place::Everywhere,
+    ),
+    hint(
+        "Ctrl+PgUp / Ctrl+PgDn",
+        "previous / next tab",
+        Place::Everywhere,
+    ),
+    hint("Ctrl+T", "terminal, again folds it", Place::Everywhere),
+    hint("Ctrl+L", "files, again hides them", Place::Everywhere),
+    hint("Ctrl+O", "open a file by name", Place::Everywhere),
+    hint("Cmd+Shift+F", "search the whole project", Place::Everywhere),
+    hint("Ctrl+Q", "close the tab", Place::Everywhere),
+    hint("F1", "every key", Place::Everywhere),
+    hint("Ctrl+S", "save", Place::Code),
+    hint("Ctrl+W", "save as", Place::Code),
+    hint("Ctrl+Z / Ctrl+Y", "undo / redo", Place::Code),
+    hint("Ctrl+X", "cut", Place::Code),
+    hint("Ctrl+C", "copy", Place::Code),
+    hint("Ctrl+V", "paste", Place::Code),
+    hint("Ctrl+K", "cut the line", Place::Code),
+    hint(
+        "Ctrl+A",
+        "mark, then move to select, again to stop",
+        Place::Code,
+    ),
+    hint("Ctrl+F", "find", Place::Code),
+    hint("Ctrl+R", "find and replace", Place::Code),
+    hint("Ctrl+G / Ctrl+D", "next / previous match", Place::Code),
+    hint("Ctrl+J", "go to a line", Place::Code),
+    hint("Ctrl+P", "where the cursor is", Place::Code),
+    hint("Ctrl+Space", "completions", Place::Code),
+];
+
+/// The code editor, and not the other text fields, which share its keys.
+const CODE: Option<&str> = Some("Input && mode == editor");
+const TEXT: Option<&str> = Some("Input");
+/// Keys typed in a terminal belong to the program in it, except the few that
+/// move around the window.
+const NOT_TERMINAL: Option<&str> = Some("Workspace && !Terminal");
+
+pub fn bind(cx: &mut App) {
+    cx.bind_keys([
+        // Text editing, also in the chat's message field.
+        KeyBinding::new("ctrl-c", input::Copy, TEXT),
+        KeyBinding::new("ctrl-x", input::Cut, TEXT),
+        KeyBinding::new("ctrl-v", input::Paste, TEXT),
+        KeyBinding::new("ctrl-z", input::Undo, TEXT),
+        KeyBinding::new("ctrl-y", input::Redo, TEXT),
+        // Code only.
+        KeyBinding::new("ctrl-f", input::Search, CODE),
+        KeyBinding::new("ctrl-b", input::Search, CODE),
+        KeyBinding::new("ctrl-r", input::Replace, CODE),
+        KeyBinding::new("ctrl-k", CutLine, CODE),
+        KeyBinding::new("ctrl-a", ToggleMark, CODE),
+        KeyBinding::new("ctrl-g", FindNext, CODE),
+        KeyBinding::new("ctrl-d", FindPrevious, CODE),
+        KeyBinding::new("ctrl-j", GoToLine, CODE),
+        KeyBinding::new("ctrl-p", ShowPosition, CODE),
+        KeyBinding::new("ctrl-space", input::ShowCompletions, CODE),
+        KeyBinding::new("ctrl-s", Save, NOT_TERMINAL),
+        KeyBinding::new("cmd-s", Save, NOT_TERMINAL),
+        KeyBinding::new("ctrl-w", SaveAs, NOT_TERMINAL),
+        KeyBinding::new("cmd-shift-s", SaveAs, NOT_TERMINAL),
+        KeyBinding::new("ctrl-q", CloseTab, NOT_TERMINAL),
+        KeyBinding::new("ctrl-o", OpenByName, NOT_TERMINAL),
+        KeyBinding::new("ctrl-l", ToggleFiles, NOT_TERMINAL),
+        // The window, from anywhere.
+        KeyBinding::new("cmd-w", CloseTab, Some("Workspace")),
+        KeyBinding::new("cmd-p", OpenByName, Some("Workspace")),
+        KeyBinding::new("cmd-b", ToggleFiles, Some("Workspace")),
+        KeyBinding::new("cmd-n", New, Some("Workspace")),
+        KeyBinding::new("ctrl-n", New, Some("Workspace")),
+        KeyBinding::new("ctrl-t", ToggleTerminal, Some("Workspace")),
+        KeyBinding::new("ctrl-]", SwitchPane, Some("Workspace")),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace")),
+        KeyBinding::new("ctrl-pageup", PreviousTab, Some("Workspace")),
+        KeyBinding::new("cmd-shift-]", NextTab, Some("Workspace")),
+        KeyBinding::new("cmd-shift-[", PreviousTab, Some("Workspace")),
+        KeyBinding::new("cmd-shift-f", SearchProject, Some("Workspace")),
+        KeyBinding::new("f1", ShowKeys, Some("Workspace")),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+}
