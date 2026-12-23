@@ -3816,7 +3816,7 @@ name = "likhai-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "serde",
+ "rustix",
  "serde_json",
  "tempfile",
 ]
