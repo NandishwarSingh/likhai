@@ -1,6 +1,7 @@
 //! One window for one project: the lists on the left, the chat in the middle,
 //! code beside it and terminals at the bottom.
 
+use std::env;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,6 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use likhai_cli::Waiting;
 use likhai_files::find::Index;
 use likhai_files::tree::Tree;
 use likhai_files::watch::{self, Watcher};
@@ -22,6 +24,7 @@ use likhai_files::watch::{self, Watcher};
 use crate::agent_view::{AgentView, AgentViewEvent};
 use crate::agentnet::{AgentNet, News, news};
 use crate::agents::{Agents, AgentsEvent, Shown as Side, tell_failure};
+use crate::app;
 use crate::boss::Programs;
 use crate::chat::{Chat, Setting};
 use crate::chats::{Chats, ChatsEvent, heading};
@@ -34,7 +37,7 @@ use crate::keymap::{
 };
 use crate::message::{Attached, Code};
 use crate::picker::{Mode, Picker, PickerEvent};
-use crate::state::{self, Project};
+use crate::state::{self, Project, Settings};
 use crate::task_view::{TaskView, TaskViewEvent};
 use crate::tasks_view::{ShowTask, TasksView};
 use crate::terminals::{Terminals, TerminalsEvent};
@@ -89,6 +92,10 @@ pub struct Workspace {
     code: Entity<CodePane>,
     terminals: Entity<Terminals>,
     index: Arc<Mutex<Index>>,
+    /// Whether the index knows the names of the files.
+    scanned: bool,
+    /// Closes when the files from last time are open.
+    restored: async_channel::Receiver<()>,
     picker: Option<(Entity<Picker>, Subscription)>,
     /// The last search through the project, to have it again.
     searched: SharedString,
@@ -145,15 +152,35 @@ impl Focusable for Workspace {
     }
 }
 
+/// A project's folder, read enough to know that a window for it makes sense.
+pub struct Folder {
+    tree: Tree,
+    index: Index,
+}
+
+impl Folder {
+    pub fn open(root: &Path) -> Result<Self> {
+        let tree = Tree::open(root)?;
+        let index = Index::empty(tree.root())?;
+        Ok(Self { tree, index })
+    }
+}
+
+/// Whether a folder holds the whole home folder. That isn't a project, so
+/// nothing reads all of it without being asked.
+fn is_wide(root: &Path) -> bool {
+    env::home_dir().is_some_and(|home| home.starts_with(root))
+}
+
 impl Workspace {
     pub fn new(
-        root: &Path,
+        folder: Folder,
         state: &Path,
         programs: Programs,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Self> {
-        let tree = Tree::open(root)?;
+    ) -> Self {
+        let Folder { tree, index } = folder;
         let root = tree.root().to_owned();
         let project = Project::load(state, &root);
         let last_event = project.last_event;
@@ -169,14 +196,17 @@ impl Workspace {
         let files = cx.new(|cx| Files::new(tree, project.open_folders.clone(), cx));
         let code = cx.new(|cx| CodePane::new(root.clone(), cx));
         let terminals = cx.new(|cx| Terminals::new(root.clone(), cx));
-        let index = Arc::new(Mutex::new(Index::empty(&root)?));
+        let index = Arc::new(Mutex::new(index));
 
         let (changed, changes) = async_channel::unbounded();
-        let watcher = watch::watch(&root, move |paths| {
-            // Fails once the window is gone.
-            let _ = changed.send_blocking(paths);
-        })
-        .context("changes made outside likhai won't show");
+        let wide = is_wide(&root);
+        let watcher = (!wide).then(|| {
+            watch::watch(&root, move |paths| {
+                // Fails once the window is gone.
+                let _ = changed.send_blocking(paths);
+            })
+            .context("changes made outside likhai won't show")
+        });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(paths) = changes.recv().await {
                 let told = this.update_in(cx, |this, window, cx| this.changed(paths, window, cx));
@@ -218,6 +248,8 @@ impl Workspace {
             code,
             terminals,
             index,
+            scanned: false,
+            restored: async_channel::bounded(1).1,
             picker: None,
             searched: SharedString::default(),
             keys_shown: false,
@@ -240,15 +272,59 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         match watcher {
-            Ok(watcher) => workspace._watcher = Some(watcher),
-            Err(error) => {
+            Some(Ok(watcher)) => workspace._watcher = Some(watcher),
+            Some(Err(error)) => {
                 window.push_notification(Notification::warning(format!("{error:#}.")), cx);
             }
+            None => {}
         }
         window.set_window_title(&workspace.name);
-        workspace.scan(cx);
+        if !wide {
+            workspace.scan(cx);
+        }
         workspace.restore(window, cx);
-        Ok(workspace)
+        workspace
+    }
+
+    /// Opens a file for the `likhai` command. The terminal waits until the
+    /// file is closed, or goes on right away when it can't be opened.
+    pub fn open_from_terminal(
+        &mut self,
+        path: PathBuf,
+        place: Place,
+        waiting: Option<Waiting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self.restored.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            // The files from last time come first, so this one ends up in
+            // front of them.
+            _ = restored.recv().await;
+            let opening = this.update_in(cx, |this, window, cx| {
+                this.open(path.clone(), place, window, cx)
+            });
+            let Ok(true) = async { anyhow::Ok(opening?.await) }.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                let document = this.code.read(cx).find(&path, cx).cloned();
+                if let (Some(document), Some(waiting)) = (document, waiting) {
+                    document.update(cx, |document, _| document.keep_waiting(waiting));
+                }
+                window.focus(&this.code.focus_handle(cx), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The terminals that wait for a file can go on, because the app ends.
+    pub fn let_go(&self, cx: &mut App) {
+        let documents: Vec<_> = self.code.read(cx).documents().cloned().collect();
+        for document in documents {
+            document.update(cx, |document, _| document.let_go());
+        }
     }
 
     pub fn code(&self) -> &Entity<CodePane> {
@@ -264,7 +340,8 @@ impl Workspace {
     }
 
     /// Reads the names of all files, which takes a moment in a large project.
-    fn scan(&self, cx: &mut Context<Self>) {
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        self.scanned = true;
         let index = self.index.clone();
         let work = cx.background_executor().spawn(async move {
             lock(&index).scan();
@@ -287,8 +364,11 @@ impl Workspace {
         let files = self.project.files.clone();
         let active = self.project.active;
         let code = self.code.clone();
+        let (restoring, restored) = async_channel::bounded::<()>(1);
+        self.restored = restored;
         window.focus(&self.focus, cx);
         cx.spawn_in(window, async move |this, cx| {
+            let _restoring = restoring;
             for file in files {
                 if !file.path.is_file() {
                     continue;
@@ -994,6 +1074,9 @@ impl Workspace {
         if self.picker.is_none() {
             self.before_picker = window.focused(cx);
         }
+        if !self.scanned && mode != Mode::Line {
+            self.scan(cx);
+        }
         let index = self.index.clone();
         let root = self.root.clone();
         let picker = cx.new(|cx| Picker::new(mode, index, root, &text, window, cx));
@@ -1156,6 +1239,10 @@ impl Workspace {
                 .w(px(440.))
                 .child(v_flex().gap_1().children(lines.clone()))
                 .on_ok(|_, _, _| false)
+                .on_cancel(|_, _, cx| {
+                    app::stay(cx);
+                    true
+                })
                 .footer(
                     h_flex()
                         .w_full()
@@ -1174,7 +1261,10 @@ impl Workspace {
                         .child(
                             Button::new("cancel")
                                 .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(|_, window, cx| {
+                                    app::stay(cx);
+                                    window.close_dialog(cx);
+                                }),
                         )
                         .when(can_save, |footer| {
                             footer.child(
@@ -1197,9 +1287,15 @@ impl Workspace {
     fn save_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saving = self.code.update(cx, |code, cx| code.save_all(window, cx));
         cx.spawn_in(window, async move |_, cx| {
-            if saving.await {
-                cx.update(|window, _| window.remove_window()).ok();
-            }
+            let saved = saving.await;
+            cx.update(|window, cx| {
+                if saved {
+                    window.remove_window();
+                } else {
+                    app::stay(cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -1276,7 +1372,14 @@ impl Workspace {
                             if dark { IconName::Sun } else { IconName::Moon },
                             if dark { "Light" } else { "Dark" },
                         )
-                        .on_click(|_, window, cx| theme::switch(window, cx)),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            theme::switch(window, cx);
+                            let light = !cx.theme().is_dark();
+                            let saved = Settings::update(&this.state, |all| all.light = light);
+                            if let Err(error) = saved {
+                                this.say(format!("the theme isn't saved: {error}"), cx);
+                            }
+                        })),
                     ),
             )
     }

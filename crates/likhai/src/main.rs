@@ -1,95 +1,118 @@
-use std::env;
-use std::path::PathBuf;
+//! `likhai` in a terminal hands its arguments to the running app, or starts
+//! one. `likhai --app` is that app.
 
-use gpui_kit::component::{ThemeMode, TitleBar};
-use gpui_kit::*;
+use std::ffi::OsString;
+use std::os::unix::process::parent_id;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use std::{env, io, thread};
+
+use likhai::app::{self, Asked};
 use likhai::boss::Programs;
-use likhai::code_pane::Place;
-use likhai::state::{self, Project, Settings};
-use likhai::workspace::Workspace;
-use likhai::{
-    chat, composer, files, keymap, picker, syntax, task_view, tasks_view, terminal, theme,
-};
+use likhai::state;
+use likhai_cli::{BindError, Command, HELP, Server, open, parse, start_app};
 
-fn main() {
-    let folder = env::args_os().nth(1).map_or_else(
-        || env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-        PathBuf::from,
-    );
-    let (folder, file) = if folder.is_file() {
-        let around = folder.parent().map(PathBuf::from).unwrap_or_default();
-        (around, Some(folder))
+/// How long a new app waits for one that is just ending.
+const HANDOVER: Duration = Duration::from_secs(3);
+
+fn main() -> ExitCode {
+    let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    let is_app = args.first().is_some_and(|arg| arg == "--app");
+    let ended = if is_app {
+        args.remove(0);
+        run(args)
+    } else if args.is_empty() && parent_id() == 1 {
+        // The Finder and the Dock start it without a word.
+        run(args)
     } else {
-        (folder, None)
+        ask(args)
+    };
+    match ended {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("likhai: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The side of the terminal.
+fn ask(args: Vec<OsString>) -> Result<(), String> {
+    let folder = env::current_dir().map_err(|error| format!("no current folder: {error}"))?;
+    let request = match parse(args, &folder)? {
+        Command::Help => {
+            print!("{HELP}");
+            return Ok(());
+        }
+        Command::Version => {
+            println!("likhai {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Command::Open(request) => request,
+    };
+    let start = || -> io::Result<()> {
+        // The command may be a link to the real program.
+        let program = env::current_exe()?.canonicalize()?;
+        start_app(&program, &state::folder().join("likhai.log"))
+    };
+    let opened = open(&request, &state::socket(), start);
+    opened.map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// The app, until its last window is closed.
+fn run(args: Vec<OsString>) -> Result<(), String> {
+    let (ask, asked) = async_channel::unbounded();
+    let from_finder = args.is_empty() && parent_id() == 1;
+    if !args.is_empty() {
+        let folder = env::current_dir().map_err(|error| format!("no current folder: {error}"))?;
+        let Command::Open(request) = parse(args, &folder)? else {
+            return Err("--app only takes files and folders".into());
+        };
+        let first = Asked {
+            paths: request.paths,
+            reply: None,
+        };
+        _ = ask.try_send(first);
+    }
+    // First of all, so that the terminal is heard as soon as possible.
+    let server = match listen(ask) {
+        Ok(server) => server,
+        // The one that listens gets the request.
+        Err(BindError::AlreadyRunning) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
     };
     gpui_kit::application()
         .with_assets(likhai::assets::Icons)
         .run(move |cx| {
-            gpui_kit::init(cx);
-            let light = Settings::load(&state::folder()).light;
-            let mode = if light {
-                ThemeMode::Light
+            app::init(state::folder(), Programs::find(), cx);
+            app::serve(asked, cx);
+            if from_finder {
+                app::open_last(cx);
             } else {
-                ThemeMode::Dark
-            };
-            theme::install(mode, cx);
-            syntax::install(cx);
-            keymap::bind(cx);
-            files::bind(cx);
-            picker::bind(cx);
-            terminal::bind(cx);
-            composer::bind(cx);
-            chat::bind(cx);
-            tasks_view::bind(cx);
-            task_view::bind(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+                app::quit_when_lonely(cx);
+            }
+            // The terminals that wait hear from it until the very end.
+            cx.on_app_quit(move |_| {
+                let _ = &server;
+                async {}
             })
             .detach();
-            open_window(folder, file, cx);
-            cx.activate(true);
         });
+    Ok(())
 }
 
-fn open_window(folder: PathBuf, file: Option<PathBuf>, cx: &mut App) {
-    let root = folder.canonicalize().unwrap_or(folder);
-    let frame = Project::load(&state::folder(), &root).window;
-    let bounds = frame.map(|frame| {
-        WindowBounds::Windowed(Bounds::new(
-            point(px(frame.x), px(frame.y)),
-            size(px(frame.width), px(frame.height)),
-        ))
-    });
-    let bounds = bounds.unwrap_or_else(|| {
-        WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))
-    });
-    let options = WindowOptions {
-        window_bounds: Some(bounds),
-        window_min_size: Some(size(px(720.), px(480.))),
-        ..TitleBar::window_options()
-    };
-    gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| {
-            let mut workspace =
-                match Workspace::new(&root, &state::folder(), Programs::find(), window, cx) {
-                    Ok(workspace) => workspace,
-                    Err(error) => {
-                        eprintln!("likhai: {error:#}");
-                        std::process::exit(1);
-                    }
-                };
-            if let Some(file) = file {
-                workspace.open(file, Place::default(), window, cx).detach();
+fn listen(ask: async_channel::Sender<Asked>) -> Result<Server, BindError> {
+    let end = Instant::now() + HANDOVER;
+    loop {
+        let ask = ask.clone();
+        let bound = Server::bind(&state::socket(), move |request, reply| {
+            _ = ask.try_send(Asked::new(request, reply));
+        });
+        match bound {
+            Err(BindError::AlreadyRunning) if Instant::now() < end => {
+                thread::sleep(Duration::from_millis(50));
             }
-            let this = cx.entity().downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                this.update(cx, |this, cx| this.may_close(window, cx))
-                    .unwrap_or(true)
-            });
-            workspace
-        })
-    })
-    .detach_and_log_err(cx);
+            bound => return bound,
+        }
+    }
 }

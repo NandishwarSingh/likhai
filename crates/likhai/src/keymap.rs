@@ -47,6 +47,9 @@ actions!(
         PreviousTab,
         SearchProject,
         ShowKeys,
+        NewWindow,
+        OpenFolder,
+        CloseWindow,
         Quit,
     ]
 );
@@ -153,6 +156,8 @@ pub const HINTS: &[Hint] = &[
     hint("Ctrl+O", "open a file by name", Place::Everywhere),
     hint("Cmd+Shift+F", "search the whole project", Place::Everywhere),
     hint("Ctrl+Q", "close the tab", Place::Everywhere),
+    hint("Cmd+O", "open a folder in a new window", Place::Everywhere),
+    hint("Cmd+Shift+W", "close the window", Place::Everywhere),
     hint("Cmd+Alt+B", "fold the chat", Place::Everywhere),
     hint("Cmd+Alt+A", "agents and tasks", Place::Everywhere),
     hint(
@@ -247,6 +252,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-[", PreviousTab, Some("Workspace")),
         KeyBinding::new("cmd-shift-f", SearchProject, Some("Workspace")),
         KeyBinding::new("f1", ShowKeys, Some("Workspace")),
+        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("cmd-shift-n", NewWindow, None),
+        KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }

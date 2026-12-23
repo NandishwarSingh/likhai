@@ -49,6 +49,8 @@ pub struct Document {
     show_cursor: bool,
     /// Closes when the last save that was started is over.
     saving: Option<async_channel::Receiver<()>>,
+    /// Terminals that go on when this is closed.
+    waiting: Vec<likhai_cli::Waiting>,
     _changes: Subscription,
 }
 
@@ -61,6 +63,16 @@ impl Focusable for Document {
 }
 
 impl Document {
+    /// Keeps a terminal waiting until this is closed.
+    pub fn keep_waiting(&mut self, waiting: likhai_cli::Waiting) {
+        self.waiting.push(waiting);
+    }
+
+    /// The app ends, which closes everything.
+    pub fn let_go(&mut self) {
+        self.waiting.clear();
+    }
+
     /// A file that was read from `path`.
     pub fn open(path: PathBuf, file: Loaded, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut document = Self::with_text(&file.text, Some(path), window, cx);
@@ -106,6 +118,7 @@ impl Document {
             mark: None,
             show_cursor: false,
             saving: None,
+            waiting: Vec::new(),
             _changes: changes,
         }
     }

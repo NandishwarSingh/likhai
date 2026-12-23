@@ -87,6 +87,8 @@ pub struct Chat {
 #[serde(default)]
 pub struct Settings {
     pub light: bool,
+    /// The projects that were opened, the last one first.
+    pub projects: Vec<PathBuf>,
 }
 
 /// `~/Library/Application Support/likhai`, or `$LIKHAI_STATE` for checks.
@@ -96,6 +98,14 @@ pub fn folder() -> PathBuf {
     }
     let home = env::var_os("HOME").unwrap_or_default();
     Path::new(&home).join("Library/Application Support/likhai")
+}
+
+/// Where the app listens for the `likhai` command.
+pub fn socket() -> PathBuf {
+    match env::var_os("LIKHAI_STATE").filter(|folder| !folder.is_empty()) {
+        Some(folder) => Path::new(&folder).join("likhai.sock"),
+        None => likhai_cli::default_path(),
+    }
 }
 
 fn project_file(folder: &Path, root: &Path) -> PathBuf {
@@ -132,8 +142,11 @@ impl Settings {
         read(&folder.join("settings.json"))
     }
 
-    pub fn save(&self, folder: &Path) -> io::Result<()> {
-        write(&folder.join("settings.json"), self)
+    /// Changes one thing, and keeps what other windows wrote.
+    pub fn update(folder: &Path, change: impl FnOnce(&mut Self)) -> io::Result<()> {
+        let mut settings = Self::load(folder);
+        change(&mut settings);
+        write(&folder.join("settings.json"), &settings)
     }
 }
 

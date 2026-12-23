@@ -12,7 +12,7 @@ use gpui_kit::component::{Root, ThemeMode, WindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use likhai::boss::Programs;
 use likhai::code_pane::Place;
-use likhai::workspace::Workspace;
+use likhai::workspace::{Folder, Workspace};
 use tempfile::{TempDir, tempdir};
 
 /// A project with three files, and a place for its state.
@@ -50,10 +50,10 @@ fn window<'a>(
     state: &Path,
     cx: &'a mut TestAppContext,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let folder = Folder::open(project).unwrap();
     let mut opened = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(project, state, Programs::default(), window, cx).unwrap());
+        let workspace = cx.new(|cx| Workspace::new(folder, state, Programs::default(), window, cx));
         opened = Some(workspace.clone());
         Root::new(workspace, window, cx)
     });

@@ -14,7 +14,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use likhai::boss::Programs;
 use likhai::chat::{Chat, Mark};
 use likhai::transcript::{Row, Transcript};
-use likhai::workspace::Workspace;
+use likhai::workspace::{Folder, Workspace};
 use rusqlite::Connection;
 use tempfile::{TempDir, tempdir};
 
@@ -150,10 +150,10 @@ impl World {
         cx: &'a mut TestAppContext,
     ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
         let (root, state, programs) = (self.root(), self.state.path(), self.programs());
+        let folder = Folder::open(&root).unwrap();
         let mut opened = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let workspace =
-                cx.new(|cx| Workspace::new(&root, state, programs, window, cx).unwrap());
+            let workspace = cx.new(|cx| Workspace::new(folder, state, programs, window, cx));
             opened = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });

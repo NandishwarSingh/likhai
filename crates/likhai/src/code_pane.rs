@@ -42,7 +42,7 @@ pub struct CodePane {
     open: Vec<Open>,
     active: usize,
     /// Files still being read, so that asking twice opens one tab.
-    loading: Vec<PathBuf>,
+    loading: Vec<(PathBuf, async_channel::Receiver<()>)>,
     scroll: ScrollHandle,
     focus: FocusHandle,
 }
@@ -115,10 +115,17 @@ impl CodePane {
             self.go_to(index, place, window, cx);
             return Task::ready(true);
         }
-        if self.loading.contains(&path) {
-            return Task::ready(false);
+        if let Some((_, loaded)) = self.loading.iter().find(|(there, _)| *there == path) {
+            let loaded = loaded.clone();
+            return cx.spawn(async move |this, cx| {
+                _ = loaded.recv().await;
+                this.read_with(cx, |this, cx| this.position(&path, cx).is_some())
+                    .unwrap_or(false)
+            });
         }
-        self.loading.push(path.clone());
+        // Closes when the file is there.
+        let (loading, loaded) = async_channel::bounded::<()>(1);
+        self.loading.push((path.clone(), loaded));
         let from = path.clone();
         let read = cx.background_executor().spawn(async move {
             match from.symlink_metadata() {
@@ -128,8 +135,9 @@ impl CodePane {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
+            let _loading = loading;
             this.update_in(cx, |this, window, cx| {
-                this.loading.retain(|loading| *loading != path);
+                this.loading.retain(|(there, _)| *there != path);
                 let document = match result {
                     Ok(file) => cx.new(|cx| match file {
                         Some(file) => Document::open(path.clone(), file, window, cx),

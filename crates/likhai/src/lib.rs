@@ -4,6 +4,7 @@
 pub mod agent_view;
 pub mod agentnet;
 pub mod agents;
+pub mod app;
 pub mod ask;
 pub mod assets;
 pub mod boss;
@@ -18,6 +19,7 @@ pub mod document;
 pub mod files;
 pub mod keymap;
 pub mod languages;
+pub mod menus;
 pub mod message;
 pub mod picker;
 pub mod state;
