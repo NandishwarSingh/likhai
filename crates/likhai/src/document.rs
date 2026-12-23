@@ -1,0 +1,513 @@
+//! One open file: its editor, whether it has changes, and saving it.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{self, Editor, EditorState, InputEvent, Position, Rope};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use likhai_files::save::{self, Format, Loaded, SaveError, Stamp};
+
+use crate::{code, keymap, languages};
+
+pub enum DocumentEvent {
+    /// Its name, or whether it has unsaved changes.
+    Changed,
+    Saved,
+    /// It was written for the first time or under a new name.
+    Moved,
+}
+
+/// How the file on disk compares with the one that was opened.
+enum Disk {
+    Same,
+    /// Something else wrote it while there were unsaved changes here.
+    Changed(Box<Loaded>),
+    Deleted,
+}
+
+pub struct Document {
+    path: Option<PathBuf>,
+    name: SharedString,
+    language: &'static str,
+    editor: Entity<EditorState>,
+    format: Format,
+    /// Nothing for a file that isn't on disk yet.
+    stamp: Option<Stamp>,
+    /// The text on disk, to tell whether there is anything to save.
+    saved: Rope,
+    changed: bool,
+    disk: Disk,
+    /// nano's mark: where the selection that the arrow keys extend began.
+    mark: Option<usize>,
+    /// The cursor was sent somewhere, and the next frame has to scroll there.
+    show_cursor: bool,
+    /// Closes when the last save that was started is over.
+    saving: Option<async_channel::Receiver<()>>,
+    _changes: Subscription,
+}
+
+impl EventEmitter<DocumentEvent> for Document {}
+
+impl Focusable for Document {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.read(cx).focus_handle(cx)
+    }
+}
+
+impl Document {
+    /// A file that was read from `path`.
+    pub fn open(path: PathBuf, file: Loaded, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut document = Self::with_text(&file.text, Some(path), window, cx);
+        document.format = file.format();
+        document.stamp = Some(file.stamp);
+        if file.read_only {
+            document
+                .editor
+                .update(cx, |editor, cx| editor.set_readonly(true, cx));
+        }
+        document
+    }
+
+    /// An empty file, which has a path when one was asked for by name.
+    pub fn new_file(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_text("", path, window, cx)
+    }
+
+    fn with_text(
+        text: &str,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let language = path.as_deref().map_or("text", languages::of);
+        let editor = cx.new(|cx| code::editor(text.to_owned(), language, window, cx));
+        let changes = cx.subscribe_in(&editor, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.mark = None;
+                this.compare(cx);
+            }
+        });
+        Self {
+            name: name_of(path.as_deref()),
+            path,
+            language,
+            saved: editor.read(cx).text().clone(),
+            editor,
+            format: Format::default(),
+            stamp: None,
+            changed: false,
+            disk: Disk::Same,
+            mark: None,
+            show_cursor: false,
+            saving: None,
+            _changes: changes,
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn name(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    pub fn language(&self) -> &'static str {
+        self.language
+    }
+
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    /// Whether closing it would lose something.
+    pub fn has_changes(&self) -> bool {
+        self.changed
+    }
+
+    pub fn is_empty(&self, cx: &App) -> bool {
+        self.path.is_none() && self.editor.read(cx).text().len() == 0
+    }
+
+    pub fn is_marking(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    fn compare(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).text();
+        let new_file = self.stamp.is_none() && text.len() > 0;
+        let changed = new_file || text.len() != self.saved.len() || *text != self.saved;
+        if changed != self.changed {
+            self.changed = changed;
+            cx.emit(DocumentEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Lines and columns count from 1, the way people and compilers do.
+    pub fn go_to(&mut self, line: u32, column: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let place = Position::new(line.saturating_sub(1), column.saturating_sub(1));
+            editor.set_cursor_position(place, window, cx);
+        });
+        self.show_cursor = true;
+        cx.notify();
+    }
+
+    /// Scrolls to the cursor when it's out of sight, and puts it a third of
+    /// the way down, with what's around it in view.
+    fn scroll_to_cursor(&self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let (Some(height), Some(rows)) = (editor.line_height(), editor.visible_row_range())
+            else {
+                return;
+            };
+            let row = editor.cursor_position().line as usize;
+            if (rows.start..rows.end.saturating_sub(2)).contains(&row) {
+                return;
+            }
+            let top = row.saturating_sub(rows.len() / 3);
+            editor.set_scroll_offset(point(px(0.), height * -(top as f32)), cx);
+        });
+    }
+
+    /// The line and column of the cursor, from 1, and how many letters are
+    /// selected.
+    pub fn place(&self, cx: &App) -> (u32, u32, usize) {
+        let editor = self.editor.read(cx);
+        let place = editor.cursor_position();
+        let selected = editor
+            .selections()
+            .iter()
+            .map(|(range, _)| editor.text().slice(range.clone()).chars().count())
+            .sum();
+        (place.line + 1, place.character + 1, selected)
+    }
+
+    /// The file was renamed or moved in the tree.
+    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.name = name_of(Some(&path));
+        let language = languages::of(&path);
+        if language != self.language {
+            self.language = language;
+            self.editor
+                .update(cx, |editor, cx| editor.set_highlighter(language, cx));
+        }
+        self.path = Some(path);
+        cx.emit(DocumentEvent::Moved);
+        cx.notify();
+    }
+
+    /// Writes the file. The answer says whether it's on disk now; when it
+    /// isn't, the reason is already on screen.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.write(false, window, cx)
+    }
+
+    /// Writes it under another path, asking nothing: the panel that picked the
+    /// name has already asked about replacing.
+    pub fn save_as(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        self.stamp = None;
+        self.set_path(path, cx);
+        self.write(true, window, cx)
+    }
+
+    fn write(&mut self, anyway: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let text = self.editor.read(cx).text().clone();
+        let (saving, saved) = async_channel::bounded(1);
+        let earlier = self.saving.replace(saved);
+        cx.spawn_in(window, async move |this, cx| {
+            let _saving = saving;
+            // Two saves in a row land in order, and the second knows what the
+            // first one left on disk.
+            if let Some(earlier) = earlier {
+                let _ = earlier.recv().await;
+            }
+            let written = text.clone();
+            let Ok(work) = this.update(cx, |this, cx| this.put_on_disk(text, anyway, cx)) else {
+                return false;
+            };
+            let result = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.after_write(result, written, window, cx)
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn put_on_disk(&self, text: Rope, anyway: bool, cx: &App) -> Task<Result<Stamp, SaveError>> {
+        // Without a path it's asked for before this.
+        let path = self.path.clone().unwrap_or_default();
+        let (format, stamp) = (self.format.clone(), self.stamp);
+        cx.background_executor().spawn(async move {
+            let text = text.to_string();
+            match stamp {
+                Some(stamp) if !anyway => save::save(&path, &text, &format, &stamp),
+                None if !anyway && path.exists() => match save::load(&path) {
+                    Ok(current) => Err(SaveError::ChangedOnDisk { current }),
+                    Err(_) => save::save_anyway(&path, &text, &format),
+                },
+                _ => save::save_anyway(&path, &text, &format),
+            }
+        })
+    }
+
+    fn after_write(
+        &mut self,
+        result: Result<Stamp, SaveError>,
+        written: Rope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match result {
+            Ok(stamp) => {
+                self.stamp = Some(stamp);
+                self.saved = written;
+                self.disk = Disk::Same;
+                self.compare(cx);
+                cx.emit(DocumentEvent::Saved);
+                cx.notify();
+                return true;
+            }
+            Err(SaveError::ChangedOnDisk { current }) => self.disk = Disk::Changed(current.into()),
+            Err(SaveError::DeletedOnDisk) => self.disk = Disk::Deleted,
+            Err(error) => {
+                let message = format!("{} wasn't saved: {error}.", self.name);
+                window.push_notification(Notification::error(message), cx);
+            }
+        }
+        cx.notify();
+        false
+    }
+
+    /// Something changed on disk. Without unsaved changes the new text just
+    /// appears; otherwise the person picks.
+    pub fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(path), Some(stamp)) = (self.path.clone(), self.stamp) else {
+            return;
+        };
+        let from = path.clone();
+        let read = cx.background_executor().spawn(async move {
+            match save::load(&from) {
+                Ok(file) if file.stamp.same_content(&stamp) => Disk::Same,
+                Ok(file) => Disk::Changed(file.into()),
+                Err(_) if !from.exists() => Disk::Deleted,
+                // Not text any more, or not allowed: saving will say so.
+                Err(_) => Disk::Same,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let disk = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // It may have been saved or renamed here since it was read.
+                let same = this.stamp.is_some_and(|now| now.same_content(&stamp));
+                if !same || this.path.as_ref() != Some(&path) {
+                    return;
+                }
+                match disk {
+                    Disk::Changed(file) if !this.changed => this.take(&file, window, cx),
+                    disk => this.disk = disk,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows what's on disk. What was here before is one undo away.
+    fn take(&mut self, file: &Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        self.format = file.format();
+        self.stamp = Some(file.stamp);
+        self.saved = Rope::from(file.text.as_str());
+        self.disk = Disk::Same;
+        self.editor
+            .update(cx, |editor, cx| code::put(editor, &file.text, window, cx));
+        self.compare(cx);
+    }
+
+    pub fn use_theirs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Disk::Changed(file) = std::mem::replace(&mut self.disk, Disk::Same) {
+            self.take(&file, window, cx);
+        }
+        window.focus(&self.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Keeps the text from here. The other version goes under it in the undo
+    /// steps, so neither is lost.
+    pub fn keep_mine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Disk::Changed(file) = std::mem::replace(&mut self.disk, Disk::Same) {
+            let mine = self.editor.read(cx).text().to_string();
+            self.take(&file, window, cx);
+            self.editor
+                .update(cx, |editor, cx| code::put(editor, &mine, window, cx));
+        }
+        self.write(true, window, cx).detach();
+        window.focus(&self.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn enter(&mut self, action: &input::Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if action.secondary {
+            return;
+        }
+        let done = self
+            .editor
+            .update(cx, |editor, cx| code::enter_before_text(editor, window, cx));
+        if done {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Cuts the selection, or the whole line when there is none.
+    fn cut_line(&mut self, _: &keymap::CutLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let nothing = editor
+                .selections()
+                .iter()
+                .all(|(range, _)| range.is_empty());
+            if nothing {
+                let range = code::whole_lines(editor.text(), editor.selected_range());
+                editor.set_selected_range(range, cx);
+            }
+        });
+        window.dispatch_action(Box::new(input::Cut), cx);
+    }
+
+    fn toggle_mark(&mut self, _: &keymap::ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark = match self.mark {
+            Some(_) => None,
+            None => Some(self.editor.read(cx).cursor()),
+        };
+        cx.emit(DocumentEvent::Changed);
+        cx.notify();
+    }
+
+    fn end_mark(&mut self, cx: &mut Context<Self>) {
+        if self.mark.take().is_some() {
+            cx.emit(DocumentEvent::Changed);
+        }
+    }
+
+    /// While the mark is set, a key that moves the cursor also selects. The
+    /// kit moves from a selection's edge, so it's folded to the cursor first
+    /// and spread out again afterwards.
+    fn moving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mark) = self.mark else { return };
+        self.editor.update(cx, |editor, cx| {
+            let cursor = editor.cursor();
+            editor.set_selected_range(cursor..cursor, cx);
+        });
+        cx.defer_in(window, move |this, _, cx| {
+            this.editor.update(cx, |editor, cx| {
+                let cursor = editor.cursor();
+                let range = mark.min(cursor)..mark.max(cursor);
+                editor.set_selected_range_with_direction(range, cursor < mark, cx);
+                cx.notify();
+            });
+        });
+    }
+
+    fn conflict(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (text, take) = match self.disk {
+            Disk::Same => return None,
+            Disk::Changed(_) => ("This file was also changed outside likhai.", true),
+            Disk::Deleted => ("This file was deleted outside likhai.", false),
+        };
+        let bar = h_flex()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .text_sm()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().child(text))
+            .when(take, |bar| {
+                bar.child(
+                    Button::new("theirs")
+                        .small()
+                        .ghost()
+                        .label("Use the version on disk")
+                        .on_click(cx.listener(|this, _, window, cx| this.use_theirs(window, cx))),
+                )
+            })
+            .child(
+                Button::new("mine")
+                    .small()
+                    .label(if take { "Keep mine" } else { "Save it again" })
+                    .on_click(cx.listener(|this, _, window, cx| this.keep_mine(window, cx))),
+            );
+        Some(bar)
+    }
+}
+
+fn name_of(path: Option<&Path>) -> SharedString {
+    path.and_then(Path::file_name)
+        .map_or("untitled".into(), |name| {
+            name.to_string_lossy().into_owned().into()
+        })
+}
+
+impl Render for Document {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.show_cursor) {
+            // A new editor has to be laid out before it knows its lines.
+            cx.on_next_frame(window, |this, _, cx| this.scroll_to_cursor(cx));
+        }
+        /// Every key that moves the cursor goes through `moving` first.
+        macro_rules! moves {
+            ($element:expr, $($action:ident),+) => {
+                $element$(.capture_action(cx.listener(|this, _: &input::$action, window, cx| {
+                    this.moving(window, cx);
+                })))+
+            };
+        }
+        let element = v_flex()
+            .size_full()
+            .capture_action(cx.listener(Self::enter))
+            .on_action(cx.listener(Self::cut_line))
+            .on_action(cx.listener(Self::toggle_mark))
+            .capture_action(cx.listener(|this, _: &input::Escape, _, cx| this.end_mark(cx)))
+            .capture_action(cx.listener(|this, _: &input::Copy, _, cx| this.end_mark(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_mark(cx)),
+            );
+        moves!(
+            element,
+            MoveUp,
+            MoveDown,
+            MoveLeft,
+            MoveRight,
+            MoveHome,
+            MoveEnd,
+            MovePageUp,
+            MovePageDown,
+            MoveToStart,
+            MoveToEnd,
+            MoveToPreviousWord,
+            MoveToNextWord
+        )
+        .children(self.conflict(cx))
+        .child(
+            div().flex_1().min_h_0().child(
+                Editor::new(&self.editor)
+                    .size_full()
+                    .h_full()
+                    .bordered(false)
+                    .appearance(false),
+            ),
+        )
+    }
+}

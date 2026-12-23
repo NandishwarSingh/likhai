@@ -36,16 +36,21 @@ pub struct Match {
 
 impl Index {
     pub fn new(root: impl AsRef<Path>) -> anyhow::Result<Index> {
+        let mut index = Index::empty(root)?;
+        index.scan();
+        Ok(index)
+    }
+
+    /// One that knows no files until `scan` is called, which takes a moment in a large project.
+    pub fn empty(root: impl AsRef<Path>) -> anyhow::Result<Index> {
         let root = root.as_ref();
         let root = root
             .canonicalize()
             .with_context(|| format!("can't open {}", root.display()))?;
-        let mut index = Index {
+        Ok(Index {
             root,
             paths: Vec::new(),
-        };
-        index.scan();
-        Ok(index)
+        })
     }
 
     /// The project folder with every symlink in its path followed.
@@ -117,7 +122,7 @@ impl Index {
         self.paths.dedup();
     }
 
-    fn scan(&mut self) {
+    pub fn scan(&mut self) {
         let (sender, receiver) = channel();
         walk(&self.root).build_parallel().run(|| {
             let sender = sender.clone();

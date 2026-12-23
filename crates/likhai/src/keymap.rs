@@ -45,6 +45,51 @@ actions!(
 pub enum Place {
     Everywhere,
     Code,
+    Files,
+    Terminal,
+}
+
+/// The few keys worth showing all the time at the bottom of the window.
+pub fn short_hints(place: Place) -> &'static [(&'static str, &'static str)] {
+    match place {
+        Place::Code => &[
+            ("^S", "save"),
+            ("^F", "find"),
+            ("^R", "replace"),
+            ("^K", "cut line"),
+            ("^A", "mark"),
+            ("^J", "line"),
+            ("^O", "open"),
+            ("^Q", "close"),
+            ("^]", "chat"),
+            ("F1", "all keys"),
+        ],
+        Place::Files => &[
+            ("Enter", "open"),
+            ("F2", "rename"),
+            ("^N", "new file"),
+            ("Delete", "to Trash"),
+            ("Cmd+Z", "undo"),
+            ("^L", "hide"),
+            ("F1", "all keys"),
+        ],
+        Place::Terminal => &[
+            ("^T", "fold"),
+            ("^N", "new terminal"),
+            ("^PgUp ^PgDn", "switch"),
+            ("Cmd+W", "close"),
+            ("^]", "code"),
+            ("F1", "all keys"),
+        ],
+        Place::Everywhere => &[
+            ("^O", "open a file"),
+            ("Cmd+Shift+F", "search"),
+            ("^L", "files"),
+            ("^T", "terminal"),
+            ("^]", "code"),
+            ("F1", "all keys"),
+        ],
+    }
 }
 
 pub struct Hint {

@@ -9,12 +9,19 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Editor, EditorState, Position};
+use gpui_kit::component::input::{EditorState, Position};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+use likhai::document::Document;
+use likhai_files::save;
+
+#[path = "../tests/model/mod.rs"]
+mod model;
+
+use model::{Model, Random};
 
 struct Bench {
-    editor: Entity<EditorState>,
+    document: Entity<Document>,
 }
 
 impl Render for Bench {
@@ -22,61 +29,7 @@ impl Render for Bench {
         div()
             .key_context("Workspace")
             .size_full()
-            .child(Editor::new(&self.editor).size_full().h_full())
-    }
-}
-
-/// Repeatable numbers without a dependency.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        usize::try_from(self.0 % n as u64).unwrap_or(0)
-    }
-}
-
-/// The same edits on plain text, with an undo step per change.
-struct Model {
-    text: String,
-    cursor: usize,
-}
-
-impl Model {
-    fn insert(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
-        self.cursor += s.len();
-    }
-
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
-    }
-
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..]
-            .find('\n')
-            .map_or(self.text.len(), |i| self.cursor + i)
-    }
-
-    /// The new line goes in as far as the whole line did, or as the next one
-    /// if that goes in further. Before the first letter it's only as far as
-    /// the cursor, so the text stays in its column.
-    fn enter(&mut self) {
-        let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
-        let line = &self.text[self.line_start()..self.line_end()];
-        let column = self.cursor - self.line_start();
-        let spaces = if column <= indent(line) && column < line.len() {
-            column
-        } else {
-            let next = self.text[self.line_end()..]
-                .strip_prefix('\n')
-                .and_then(|rest| rest.lines().next())
-                .map_or(0, indent);
-            indent(line).max(next)
-        };
-        self.insert(&format!("\n{}", " ".repeat(spaces)));
+            .child(self.document.clone())
     }
 }
 
@@ -285,6 +238,18 @@ fn main() {
     let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>());
     let lines = args.next().and_then(Result::ok).unwrap_or(200_000);
     let keys = args.next().and_then(Result::ok).unwrap_or(1_000);
+    let path = std::env::temp_dir().join(format!("likhai-{}.rs", std::process::id()));
+    let file = std::fs::write(&path, source(lines))
+        .map_err(anyhow::Error::from)
+        .and_then(|()| save::load(&path));
+    let file = match file {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+    };
+    let _ = std::fs::remove_file(&path);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -301,13 +266,13 @@ fn main() {
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                let editor = cx.new(|cx| likhai::code::editor(source(lines), "rust", window, cx));
-                cx.new(|_| Bench { editor })
+                let document = cx.new(|cx| Document::open(path, file, window, cx));
+                cx.new(|_| Bench { document })
             });
             cx.spawn(async move |cx| {
                 let result = async {
                     let (window, view) = opened.await?;
-                    let editor = cx.update(|cx| view.read(cx).editor.clone());
+                    let editor = cx.update(|cx| view.read(cx).document.read(cx).editor().clone());
                     // The person's clipboard comes back afterwards.
                     let clipboard = cx.update(|cx| {
                         let old = cx.read_from_clipboard();

@@ -194,7 +194,7 @@ fn parse(
 }
 
 /// The one stretch that differs, as an edit.
-fn difference(old: &Rope, new: &Rope) -> InputEdit {
+pub(crate) fn difference(old: &Rope, new: &Rope) -> InputEdit {
     let start = same_start(old, new);
     let end = same_end(old, new, old.len().min(new.len()) - start);
     let point = |rope: &Rope, offset: usize| {

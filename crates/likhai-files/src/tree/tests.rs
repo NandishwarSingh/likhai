@@ -282,6 +282,32 @@ fn trashes_and_undoes_it() {
 }
 
 #[test]
+fn copies_in_from_outside_and_undoes_it() {
+    let (_folder, tree) = project(&["src/a.txt"]);
+    let outside = tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("a/b")).unwrap();
+    fs::write(outside.path().join("a/b/c.txt"), "c").unwrap();
+    fs::write(outside.path().join("a.txt"), "other").unwrap();
+
+    let copied = tree.copy_into(outside.path().join("a.txt"), "src").unwrap();
+    assert_eq!(names(&tree, "src"), ["a 2.txt", "a.txt"]);
+    assert_eq!(read(&tree, "src/a.txt"), "src/a.txt");
+    assert_eq!(read(&tree, "src/a 2.txt"), "other");
+    copied.undo().unwrap();
+    assert_eq!(names(&tree, "src"), ["a.txt"]);
+
+    tree.copy_into(outside.path().join("a"), "").unwrap();
+    assert_eq!(read(&tree, "a/b/c.txt"), "c");
+    // What was copied is still there.
+    assert!(outside.path().join("a/b/c.txt").exists());
+
+    let itself = tree.copy_into(tree.root(), "src");
+    assert!(error(itself).contains("into itself"));
+    assert!(tree.copy_into(outside.path().join("no"), "src").is_err());
+    assert_eq!(names(&tree, "src"), ["a.txt"]);
+}
+
+#[test]
 fn finds_a_trashed_file_by_its_inode() {
     let folder = tempdir().unwrap();
     let path = folder.path().join("a.rs");

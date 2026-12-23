@@ -147,6 +147,27 @@ impl Tree {
         Undo::rename(from, to)
     }
 
+    /// Copies something from outside the project into `folder`, under a free name. Undoing it puts
+    /// the copy in the Trash.
+    pub fn copy_into(&self, source: impl AsRef<Path>, folder: impl AsRef<Path>) -> Result<Undo> {
+        let source = source.as_ref();
+        let folder = self.folder(folder.as_ref())?;
+        let name = source.file_name().context("this has no name to copy")?;
+        if folder.starts_with(source) {
+            bail!("{} can't be copied into itself", source.display());
+        }
+        let target = free_name(&folder, Path::new(name));
+        if let Err(error) = copy(source, &target) {
+            // Half a copy helps nobody.
+            let _ = fs::remove_dir_all(&target).or_else(|_| fs::remove_file(&target));
+            return Err(explain(error, "copy", source));
+        }
+        Ok(Undo(Action::Trash {
+            path: target,
+            trash: self.trash.clone(),
+        }))
+    }
+
     pub fn trash(&self, path: impl AsRef<Path>) -> Result<Undo> {
         let path = self.item(path.as_ref())?;
         let metadata = fs::symlink_metadata(&path)?;
@@ -232,6 +253,52 @@ enum Action {
         item: Trashed,
         trash: Arc<dyn TrashBin>,
     },
+    Trash {
+        path: PathBuf,
+        trash: Arc<dyn TrashBin>,
+    },
+}
+
+/// `name`, or `name 2` and so on when it's taken.
+fn free_name(folder: &Path, name: &Path) -> PathBuf {
+    let first = folder.join(name);
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let stem = name.file_stem().unwrap_or(name.as_os_str());
+    let mut number = 2_u32;
+    loop {
+        let mut next = stem.to_owned();
+        next.push(format!(" {number}"));
+        if let Some(extension) = name.extension() {
+            next.push(".");
+            next.push(extension);
+        }
+        let path = folder.join(next);
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        number += 1;
+    }
+}
+
+fn copy(source: &Path, target: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)
+    } else if kind.is_dir() {
+        fs::create_dir(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if kind.is_file() {
+        fs::copy(source, target).map(|_| ())
+    } else {
+        // A pipe or a device would never end.
+        Err(io::Error::new(ErrorKind::Unsupported, "not a file"))
+    }
 }
 
 impl Undo {
@@ -250,6 +317,7 @@ impl Undo {
             Action::Remove { path, inode } => remove_empty(path, *inode),
             Action::Rename { from, to } => rename_new(from, to),
             Action::Restore { item, trash } => rename_new(&trash.find(item)?, &item.path),
+            Action::Trash { path, trash } => trash.put(path).map(|_| ()),
         }
     }
 }

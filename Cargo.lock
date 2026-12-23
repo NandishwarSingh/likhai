@@ -4132,10 +4132,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "futures",
  "gpui-kit",
+ "likhai-files",
  "likhai-term",
  "regex",
+ "serde",
  "serde_json",
+ "tempfile",
  "tree-sitter",
 ]
 

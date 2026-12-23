@@ -384,7 +384,7 @@ impl Terminal {
         }
     }
 
-    fn wheel(&mut self, event: &ScrollWheelEvent) {
+    fn wheel(&mut self, event: &ScrollEvent) {
         let lines = event.delta.pixel_delta(self.cell.height).y / self.cell.height;
         if lines != 0.0 {
             self.send_mouse(MouseAction::Wheel(lines), event.position, event.modifiers);
@@ -991,7 +991,7 @@ impl Screen {
             }
         });
         let (terminal, over) = (self.terminal.clone(), hitbox.clone());
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && over.should_handle_scroll(window) {
                 terminal.update(cx, |this, _| this.wheel(event));
                 cx.stop_propagation();

@@ -50,6 +50,7 @@ likhai-term = { path = "crates/likhai-term" }
 
 anyhow = "1"
 async-channel = "2.5"
+futures = "0.3.34"
 ignore = "0.4"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 notify = "8"
