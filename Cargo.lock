@@ -4131,8 +4131,11 @@ name = "likhai"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui-kit",
+ "likhai-term",
  "regex",
+ "serde_json",
  "tree-sitter",
 ]
 

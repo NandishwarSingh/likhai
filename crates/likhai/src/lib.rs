@@ -5,3 +5,5 @@ pub mod code;
 pub mod keymap;
 pub mod languages;
 pub mod syntax;
+pub mod terminal;
+pub mod theme;

@@ -350,6 +350,12 @@ impl Session {
         process_name(front)
     }
 
+    /// Where the program in front works now, which `cd` changes.
+    pub fn folder(&self) -> Option<PathBuf> {
+        let front = lock(&self.master).process_group_leader()?;
+        process_folder(front)
+    }
+
     fn send(&self, message: Message) {
         // Fails once the program has ended, when there's nothing left to tell.
         let _ = self.messages.send(message);
@@ -1070,6 +1076,8 @@ unsafe extern "C" {
     safe fn killpg(group: i32, signal: i32) -> i32;
     /// Writes a process's name and returns its length.
     fn proc_name(pid: i32, buffer: *mut u8, size: u32) -> i32;
+    /// Writes what `flavor` asks about a process and returns its length.
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
 }
 
 /// Tells the shell and what runs in it that the terminal is gone, as closing a
@@ -1101,4 +1109,20 @@ fn process_name(id: i32) -> Option<String> {
     let length = unsafe { proc_name(id, buffer.as_mut_ptr(), 256) };
     let name = buffer.get(..usize::try_from(length).ok()?)?;
     (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+fn process_folder(id: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    /// `PROC_PIDVNODEPATHINFO` from `sys/proc_info.h`. It fills in the current
+    /// and the root folder: 152 bytes about each, then its path.
+    const FOLDERS: i32 = 9;
+    const SIZE: usize = 2 * (152 + 1024);
+    let mut buffer = [0_u8; SIZE];
+    // SAFETY: the buffer is as long as it says.
+    let length = unsafe { proc_pidinfo(id, FOLDERS, 0, buffer.as_mut_ptr(), SIZE as i32) };
+    if usize::try_from(length).ok()? < SIZE {
+        return None;
+    }
+    let path = buffer[152..152 + 1024].split(|byte| *byte == 0).next()?;
+    (!path.is_empty()).then(|| OsString::from_vec(path.to_vec()).into())
 }

@@ -253,6 +253,10 @@ fn control_c_stops_the_program_in_front() {
     let mut t = Terminal::run(&["/bin/sh", "-i"]);
     t.shows("ready>");
     assert_eq!(t.session.running(), None);
+    t.session.text("cd /usr/bin\r");
+    t.until("changed folder", |t| {
+        t.session.folder().as_deref() == Some(std::path::Path::new("/usr/bin"))
+    });
     t.session.text("sleep 100\r");
     t.until("ran sleep", |t| {
         t.session.running().as_deref() == Some("sleep")
