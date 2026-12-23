@@ -1,0 +1,88 @@
+/* # explain
+#fix the colours in here one day
+#model
+*/
+@import url("base.css#model");
+
+:root {
+  --fix: #f1f;
+  --model: #facade;
+  --explain: #e8e8e8;
+}
+
+#fix {
+  color: #fff;
+}
+
+#explain,
+#model {
+  background: #f00;
+}
+
+#fix
+{
+  margin: 0;
+}
+
+#explain
+{
+  margin: 1px;
+}
+
+#explain p,
+#fix > p,
+#model + p,
+#fix ~ p {
+  color:
+    #fed;
+  border-color:
+    #eee
+    #fff
+    #f1f1f1;
+}
+
+#fix:hover { color: #e00 }
+#fix::before { content: "#fix"; }
+#fix.open, #model.open { display: block }
+#model[data-id="#fix"] { display: none }
+#explain#fix { top: 0 }
+#fix{top:0}
+#explain{color:#fff!important}
+#m { left: 0 }
+#ex, #e, #f, #mo { right: 0 }
+#fix-button { width: 10px }
+#model_list { width: 10px }
+#explainer { width: 10px }
+#fixed { position: fixed }
+#modeling { height: 0 }
+
+@media (max-width: 600px) {
+  #fix {
+    padding: 0;
+  }
+
+	#model
+	{
+		background: url(#explain);
+	}
+}
+
+.a {
+  background-image: linear-gradient(
+    #fff,
+    #eee 20%,
+    #f00
+  );
+  fill: url("shapes.svg#model");
+}
+
+.b {
+  color:
+    #fff!important;
+  outline-color:
+    #facade !important;
+}
+
+#fix, #explain, #model, .none {
+  color: #123456 ! important;
+}

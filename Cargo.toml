@@ -59,6 +59,8 @@ portable-pty = "0.9"
 regex = "1"
 rustix = { version = "1", features = ["process"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+# The Mac's Keychain, where the API keys live.
+security-framework = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2"
@@ -66,6 +68,9 @@ tempfile = "3"
 # The version the kit parses with, so its grammars can be used here too.
 tree-sitter = "0.27"
 trash = "5"
+# Blocking https for the # commands. reqwest is in the tree through GPUI, but it
+# needs an async runtime. 3.5 is the first that can cut off a running request.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
