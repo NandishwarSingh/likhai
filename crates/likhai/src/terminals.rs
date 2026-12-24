@@ -14,6 +14,7 @@ use gpui_kit::*;
 use crate::confirm::confirm;
 use crate::tabs;
 use crate::terminal::{Terminal, TerminalEvent};
+use crate::transcript::open_web;
 
 pub enum TerminalsEvent {
     /// The last one closed.
@@ -115,7 +116,7 @@ impl Terminals {
             // failed stays, so its last words can be read.
             TerminalEvent::Ended(Some(0)) => self.remove(terminal, window, cx),
             TerminalEvent::Ended(_) => {}
-            TerminalEvent::OpenUrl(url) => cx.open_url(url),
+            TerminalEvent::OpenUrl(url) => open_web(url, cx),
             TerminalEvent::OpenFile { path, line, column } => cx.emit(TerminalsEvent::Open {
                 path: path.clone(),
                 line: *line,

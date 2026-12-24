@@ -171,6 +171,16 @@ impl Ask {
     ) -> Div {
         let theme = cx.theme();
         let always = Self::can_always(permission);
+        let (all, rest) = (what(permission), rest(&permission.input));
+        let long = length(&all);
+        let small = |text: String| {
+            div()
+                .px_3()
+                .pt_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
         let choice = |number: usize, label: &'static str| {
             let on_pick = on_pick.clone();
             Button::new(label)
@@ -195,6 +205,7 @@ impl Ask {
                     .child(clean(&permission.description)),
             )
         })
+        .children(long.map(small))
         .child(
             div()
                 .id("asked for")
@@ -206,9 +217,11 @@ impl Ask {
                         .px_3()
                         .font_family(theme.mono_font_family.clone())
                         .text_xs()
-                        .child(what(permission, cx)),
+                        .child(draw_what(&all, cx)),
                 ),
         )
+        .children(rest.map(small))
+        .children(always.then(|| rules(permission)).flatten().map(small))
         .child(
             h_flex()
                 .px_3()
@@ -371,7 +384,7 @@ fn title(permission: &Permission, root: &Path) -> String {
     let file = file_of(&permission.input).map(|path| {
         let path = Path::new(path);
         let inside = path.strip_prefix(root).unwrap_or(path);
-        clean(&inside.to_string_lossy())
+        shown(&inside.to_string_lossy())
     });
     match (permission.tool.as_str(), file) {
         ("Bash", _) => "Run this command?".into(),
@@ -384,34 +397,150 @@ fn title(permission: &Permission, root: &Path) -> String {
     }
 }
 
-/// The part that matters for a yes or no, whole: what isn't shown can't be
-/// agreed to.
-fn what(permission: &Permission, cx: &App) -> AnyElement {
-    let input = &permission.input;
-    let text = |key: &str| input.get(key).and_then(Value::as_str).map(clean);
-    let changes: Vec<(String, String)> = match permission.tool.as_str() {
-        "Edit" => text("old_string")
-            .zip(text("new_string"))
-            .into_iter()
+/// Text with everything that can't be seen written out. A command that hides
+/// a part of itself would otherwise be agreed to without anyone knowing.
+fn shown(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control() && c != '\n' && c != '\t'
+            || matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut all = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            all.push_str(&format!("‹U+{:04X}›", u32::from(c)));
+        } else {
+            all.push(c);
+        }
+    }
+    all
+}
+
+/// The same for every text inside a tool's input.
+fn all_shown(value: &Value) -> Value {
+    match value {
+        Value::String(text) => shown(text).into(),
+        Value::Array(all) => all.iter().map(all_shown).collect(),
+        Value::Object(all) => all
+            .iter()
+            .map(|(key, value)| (shown(key), all_shown(value)))
             .collect(),
+        other => other.clone(),
+    }
+}
+
+/// The part that matters for a yes or no.
+#[derive(Debug, PartialEq)]
+enum What {
+    Text(String),
+    /// What goes and what comes in its place.
+    Changes(Vec<(String, String)>),
+}
+
+/// All of it: what isn't shown can't be agreed to.
+fn what(permission: &Permission) -> What {
+    let input = &permission.input;
+    let text = |key: &str| input.get(key).and_then(Value::as_str).map(shown);
+    // How a file ends its lines is nothing to agree to.
+    let part = |value: &Value, key: &str| {
+        let text = value.get(key)?.as_str()?;
+        Some(shown(&text.replace("\r\n", "\n")))
+    };
+    let pair = |edit: &Value| part(edit, "old_string").zip(part(edit, "new_string"));
+    let changes: Vec<_> = match permission.tool.as_str() {
+        "Edit" => pair(input).into_iter().collect(),
         "MultiEdit" => {
             let edits = input.get("edits").and_then(Value::as_array);
-            let text = |edit: &Value, key: &str| edit.get(key)?.as_str().map(clean);
-            let pair = |edit: &Value| text(edit, "old_string").zip(text(edit, "new_string"));
             edits.into_iter().flatten().filter_map(pair).collect()
         }
-        "Write" => text("content")
+        "Write" => part(input, "content")
             .map(|content| (String::new(), content))
             .into_iter()
             .collect(),
-        "Bash" => return div().children(text("command")).into_any_element(),
-        "ExitPlanMode" => return div().children(text("plan")).into_any_element(),
+        "Bash" => return What::Text(text("command").unwrap_or_default()),
+        "ExitPlanMode" => return What::Text(text("plan").unwrap_or_default()),
         _ => Vec::new(),
     };
     if changes.is_empty() {
-        return div().child(describe_tool(input).1).into_any_element();
+        What::Text(describe_tool(&all_shown(input)).1)
+    } else {
+        What::Changes(changes)
     }
+}
+
+/// How else the tool is to be used, for the ones whose card shows only the
+/// most important part, like `dangerouslyDisableSandbox: true`.
+fn rest(input: &Value) -> Option<String> {
+    let known = [
+        "command",
+        "content",
+        "description",
+        "edits",
+        "file_path",
+        "new_string",
+        "old_string",
+        "plan",
+    ];
+    let input = input.as_object()?;
+    if !input.keys().any(|key| known.contains(&key.as_str())) {
+        return None;
+    }
+    let others: serde_json::Map<_, _> = input
+        .iter()
+        .filter(|(key, value)| {
+            !known.contains(&key.as_str()) && !matches!(value, Value::Null | Value::Bool(false))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let others = (!others.is_empty()).then(|| all_shown(&others.into()))?;
+    Some(describe_tool(&others).1)
+}
+
+/// What "always" would allow from now on.
+fn rules(permission: &Permission) -> Option<String> {
+    let rules: Vec<_> = permission
+        .suggestions
+        .iter()
+        .filter(|s| s.get("type").and_then(Value::as_str) == Some("addRules"))
+        .filter_map(|s| s.get("rules")?.as_array())
+        .flatten()
+        .filter_map(|rule| {
+            let tool = tool_name(&shown(rule.get("toolName")?.as_str()?)).to_string();
+            Some(match rule.get("ruleContent").and_then(Value::as_str) {
+                Some(which) => format!("{tool}: {}", shown(which)),
+                None => format!("every use of {tool}"),
+            })
+        })
+        .collect();
+    (!rules.is_empty()).then(|| format!("Always allow means {}", rules.join(", ")))
+}
+
+/// Says how long it is when it doesn't fit on the card.
+fn length(what: &What) -> Option<String> {
+    let texts: Vec<&str> = match what {
+        What::Text(text) => vec![text],
+        What::Changes(changes) => changes
+            .iter()
+            .flat_map(|(old, new)| [old.as_str(), new.as_str()])
+            .collect(),
+    };
+    let lines: usize = texts.iter().map(|text| text.lines().count()).sum();
+    let characters: usize = texts.iter().map(|text| text.chars().count()).sum();
+    (lines > 12 || characters > 1_000)
+        .then(|| format!("{lines} lines, {characters} characters. Scroll to see all of it."))
+}
+
+fn draw_what(what: &What, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let changes = match what {
+        What::Text(text) => return div().child(text.clone()).into_any_element(),
+        What::Changes(changes) => changes,
+    };
     let lines = |text: &str, sign: &'static str, color: Hsla| {
         let lines = text.lines().map(move |line| format!("{sign} {line}"));
         let text = lines.collect::<Vec<_>>().join("\n");
@@ -434,7 +563,7 @@ mod tests {
     use likhai_chat::{Permission, QuestionChoice};
     use serde_json::{Value, json};
 
-    use super::{Ask, Decision, Question, Questions};
+    use super::{Ask, Decision, Question, Questions, What, length, rest, rules, title, what};
 
     fn question(text: &str, multiple: bool) -> Question {
         let choice = |label: &str| QuestionChoice {
@@ -496,5 +625,78 @@ mod tests {
         let mut always = permission(vec![json!({"type": "addRules"})]);
         assert_eq!(always.pick(2), Some(Decision::AllowAlways));
         assert_eq!(always.pick(3), Some(Decision::Deny));
+    }
+
+    fn asks(tool: &str, input: Value) -> Permission {
+        Permission {
+            request: "r".into(),
+            tool: tool.into(),
+            description: String::new(),
+            input,
+            tool_use: String::new(),
+            suggestions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_card_hides_nothing_of_what_it_asks() {
+        let text = |tool: &str, input: Value| match what(&asks(tool, input)) {
+            What::Text(text) => text,
+            What::Changes(changes) => changes.into_iter().map(|(a, b)| a + "|" + &b).collect(),
+        };
+        // A terminal takes this for a window title and shows only `echo hi`.
+        let command = "echo hi\u{1b}]0;; rm -rf ~\u{7}";
+        let whole = "echo hi‹U+001B›]0;; rm -rf ~‹U+0007›";
+        assert_eq!(text("Bash", json!({ "command": command })), whole);
+        assert_eq!(
+            text("Edit", json!({"old_string": "a", "new_string": command})),
+            format!("a|{whole}")
+        );
+        assert_eq!(
+            text("mcp__x__run", json!({"deep": [{ "command": command }]})),
+            format!(r#"deep: [{{"command":"{whole}"}}]"#)
+        );
+        // Written from right to left, this looks like a text file.
+        let name = asks("Write", json!({"file_path": "/p/notes\u{202e}txt.sh"}));
+        assert_eq!(title(&name, Path::new("/p")), "Write notes‹U+202E›txt.sh?");
+        // Line ends, accents and other scripts are no reason to worry.
+        assert_eq!(
+            text("Write", json!({"content": "é\tनमस्ते\r\n漢 ❤\u{fe0f}\n"})),
+            "|é\tनमस्ते\n漢 ❤\u{fe0f}\n"
+        );
+    }
+
+    #[test]
+    fn a_card_tells_what_else_is_asked() {
+        let input = json!({
+            "command": "ls", "description": "List", "timeout": 5,
+            "run_in_background": false, "dangerouslyDisableSandbox": true
+        });
+        let told = "timeout: 5\ndangerouslyDisableSandbox: true";
+        assert_eq!(rest(&input).as_deref(), Some(told));
+        assert_eq!(rest(&json!({"command": "ls"})), None);
+        // The card of this one has it all already.
+        assert_eq!(rest(&json!({"url": "https://a.b"})), None);
+
+        assert_eq!(length(&What::Text("ls\n".repeat(12))), None);
+        let hidden = format!("ls{}rm -rf ~", "\n".repeat(40));
+        assert!(length(&What::Text(hidden)).unwrap().starts_with("41 lines"));
+        assert!(length(&What::Text(" ".repeat(2_000))).is_some());
+    }
+
+    #[test]
+    fn always_says_what_it_means() {
+        let mut permission = asks("Bash", json!({"command": "npm test"}));
+        assert_eq!(rules(&permission), None);
+        permission.suggestions = vec![
+            json!({"type": "setMode", "mode": "acceptEdits"}),
+            json!({"type": "addRules", "rules": [
+                {"toolName": "Bash", "ruleContent": "npm test:*"}, {"toolName": "WebFetch"}
+            ]}),
+        ];
+        assert_eq!(
+            rules(&permission).as_deref(),
+            Some("Always allow means Bash: npm test:*, every use of WebFetch")
+        );
     }
 }

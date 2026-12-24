@@ -51,7 +51,20 @@ pub(crate) fn at(chars: &[char], column: usize) -> Option<(Range<usize>, Link)> 
         return None;
     }
     let text: String = chars[start..end].iter().collect();
-    if let Some(at) = ["https://", "http://", "file://"]
+    // The Mac would start an app that such an address names, so it only counts
+    // as a file to look at.
+    if let Some(at) = text.find("file://") {
+        let skipped = text[..at].chars().count();
+        let range = start + skipped..end;
+        let after = &text[at + "file://".len()..];
+        let path = &after[after.find('/')?..];
+        return range
+            .contains(&column)
+            .then(|| file(&decoded(path)))
+            .flatten()
+            .map(|link| (range, link));
+    }
+    if let Some(at) = ["https://", "http://"]
         .iter()
         .find_map(|scheme| text.find(scheme))
     {
@@ -62,6 +75,23 @@ pub(crate) fn at(chars: &[char], column: usize) -> Option<(Range<usize>, Link)> 
             .then(|| (range, Link::Url(text[at..].to_string())));
     }
     file(&text).map(|link| (start..end, link))
+}
+
+/// `%20` as the space it stands for.
+fn decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        let code = after
+            .get(..2)
+            .filter(|_| *first == b'%')
+            .and_then(|two| std::str::from_utf8(two).ok())
+            .filter(|two| two.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|two| u8::from_str_radix(two, 16).ok());
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &after[2..] } else { after };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn in_link(c: char) -> bool {
@@ -166,6 +196,27 @@ mod tests {
         ] {
             assert_eq!(found(text).map(|(_, link)| link), Some(link), "{text}");
         }
+    }
+
+    #[test]
+    fn a_file_address_is_never_for_the_mac_to_open() {
+        for (text, path) in [
+            (
+                "file:///Applications/Cal|culator.app",
+                "/Applications/Calculator.app",
+            ),
+            (
+                "see file://mac.local/tmp/a%20b|.command",
+                "/tmp/a b.command",
+            ),
+            ("x=file:///tmp/1%|zz%C3%A9.txt", "/tmp/1%zzé.txt"),
+        ] {
+            assert_eq!(
+                found(text).map(|(_, link)| link),
+                Some(file(path, None, None))
+            );
+        }
+        assert_eq!(found("file://|"), None);
     }
 
     #[test]

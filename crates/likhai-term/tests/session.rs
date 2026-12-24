@@ -249,6 +249,37 @@ fn a_paste_that_would_run_asks_first() {
 }
 
 #[test]
+fn a_paste_cant_get_out_of_its_marks() {
+    // Between the marks nothing runs, so the text must not hold the last one.
+    let mut t = Terminal::shell("stty raw -echo; printf '\\033[?2004hready '; exec cat -v");
+    t.shows("ready");
+    t.session.paste("a\x1b[201~\rrm -rf x\r", false);
+    t.until("pasted", |t| t.text().matches("201~").count() >= 2);
+    assert_eq!(t.text().matches("^[[201~").count(), 1, "{}", t.text());
+    assert!(t.text().trim_end().ends_with("^[[201~"), "{}", t.text());
+}
+
+#[test]
+fn output_can_neither_read_the_clipboard_nor_type() {
+    // What a terminal answers arrives as if it was typed. So it may tell its
+    // size, but never give back text that the output chose or the clipboard.
+    let script = r"stty raw -echo
+printf '\033]2;rm -rf x\007\033]1;rm -rf x\007'
+printf '\033[21t\033[20t'
+printf '\033]52;c;?\007\033]52;p;?\033\\'
+printf '\033]2;?\007\005\033P$qrm -rf x\033\\\033P+q524d\033\\'
+printf '\033[18t'
+exec cat -v";
+    let mut t = Terminal::shell(script);
+    t.shows("^[[8;24;80t");
+    std::thread::sleep(Duration::from_millis(200));
+    let text = t.text();
+    assert!(!text.contains("rm -rf"), "{text}");
+    assert!(!text.contains("]52"), "{text}");
+    assert!(!t.seen.iter().any(|event| matches!(event, Event::Copy(_))));
+}
+
+#[test]
 fn control_c_stops_the_program_in_front() {
     let mut t = Terminal::run(&["/bin/sh", "-i"]);
     t.shows("ready>");

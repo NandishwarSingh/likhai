@@ -141,14 +141,23 @@ pub struct Transcript {
 
 impl EventEmitter<TranscriptEvent> for Transcript {}
 
-/// Text that others wrote. It loads no pictures, because an address could
-/// carry off what it was told, and a click on a link asks `on_link` first.
+/// Text that others wrote.
 pub fn markdown(
     view: &Entity<TextViewState>,
     on_link: impl Fn(&str, &mut App) + Send + Sync + 'static,
 ) -> TextView {
-    TextView::new(view)
-        .image_source(|_| ImageSource::Resource(Resource::Embedded("".into())))
+    guarded(TextView::new(view), on_link)
+}
+
+/// Makes a view safe for text that others wrote. It loads no pictures, because
+/// an address could carry off what it was told, and a click on a link asks
+/// `on_link` first. The kit's own popup for hovers can't be told this, but
+/// likhai gives GPUI no HTTP client, so nothing there loads either.
+pub fn guarded(
+    view: TextView,
+    on_link: impl Fn(&str, &mut App) + Send + Sync + 'static,
+) -> TextView {
+    view.image_source(|_| ImageSource::Resource(Resource::Embedded("".into())))
         .on_link_click(move |url, _, _, cx| on_link(url, cx))
         .code_block_actions(|block, _, _| {
             Clipboard::new("copy").tooltip("Copy").value(block.code())
@@ -433,14 +442,9 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
-        TextView::new(view)
-            .image_source(|_| ImageSource::Resource(Resource::Embedded("".into())))
-            .on_link_click(move |url, _, _, cx| {
-                _ = this.update(cx, |this, cx| this.follow(url, cx));
-            })
-            .code_block_actions(|block, _, _| {
-                Clipboard::new("copy").tooltip("Copy").value(block.code())
-            })
+        markdown(view, move |url, cx| {
+            _ = this.update(cx, |this, cx| this.follow(url, cx));
+        })
     }
 
     fn draw_tool(&self, index: usize, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {

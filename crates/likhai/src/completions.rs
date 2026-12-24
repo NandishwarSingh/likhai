@@ -13,6 +13,8 @@ use likhai_lsp::edits::Encoding;
 use likhai_lsp::show;
 use lsp_types::CompletionItemKind;
 
+use crate::transcript::{guarded, open_web};
+
 const ROW: Pixels = px(23.);
 const ROWS: usize = 10;
 /// How far a page key goes.
@@ -286,7 +288,7 @@ impl Menu {
                 .border_color(theme.border)
                 .rounded(theme.radius)
                 .shadow_md()
-                .child(TextView::markdown("documentation", text)),
+                .child(guarded(TextView::markdown("documentation", text), open_web)),
         )
     }
 }

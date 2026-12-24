@@ -481,7 +481,11 @@ fn answer(terminal: &mut Terminal<'static, 'static>, outside: &Rc<Outside>) -> G
     let clipboard = outside.clone();
     terminal
         .on_pty_write(move |_, data| {
-            let _ = to_program.input.send(data.to_vec());
+            // Asked for its title, a terminal types it. Output chose that title,
+            // so it could put a command at the prompt.
+            if !data.starts_with(b"\x1b]l") && !data.starts_with(b"\x1b]L") {
+                let _ = to_program.input.send(data.to_vec());
+            }
         })?
         .on_bell(move |_| bell.events.borrow_mut().push(Event::Bell))?
         .on_title_changed(move |terminal| {
