@@ -9,9 +9,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
-use likhai_files::save;
+use likhai_files::{Leftover, save};
 
 use crate::command_line::Run;
+use crate::copies::Copies;
 use crate::document::{Document, DocumentEvent};
 use crate::helper::Target;
 use crate::servers::Servers;
@@ -58,6 +59,7 @@ pub struct CodePane {
     /// The file a chat changed, on its way.
     following: Option<Task<()>>,
     servers: Entity<Servers>,
+    copies: Copies,
     /// Where the jumps to a definition came from, the last one at the end.
     trail: Vec<(PathBuf, Place)>,
     focus: FocusHandle,
@@ -75,7 +77,12 @@ impl Focusable for CodePane {
 }
 
 impl CodePane {
-    pub fn new(root: PathBuf, servers: Entity<Servers>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        root: PathBuf,
+        servers: Entity<Servers>,
+        copies: Copies,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             root,
             open: Vec::new(),
@@ -84,6 +91,7 @@ impl CodePane {
             scroll: ScrollHandle::new(),
             following: None,
             servers,
+            copies,
             trail: Vec::new(),
             focus: cx.focus_handle(),
         }
@@ -285,7 +293,8 @@ impl CodePane {
         let spare = before.filter(|index| !self.open[*index].document.read(cx).has_changes());
         let index = match spare {
             Some(index) => {
-                self.open.remove(index);
+                let before = self.open.remove(index);
+                before.document.update(cx, Document::close);
                 index
             }
             None if self.open.is_empty() => 0,
@@ -316,6 +325,58 @@ impl CodePane {
         }
     }
 
+    pub fn copies(&self) -> &Copies {
+        &self.copies
+    }
+
+    /// Opens unsaved text that a crash left behind. Gives the name of its
+    /// file, or nothing when it turns out to have been saved.
+    pub fn recover(
+        &mut self,
+        mut leftover: Leftover,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<SharedString>> {
+        let from = leftover.path.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { save::load(&from?).ok() });
+        cx.spawn_in(window, async move |this, cx| {
+            let file = read.await;
+            this.update_in(cx, |this, window, cx| {
+                if file.as_ref().is_some_and(|file| file.text == leftover.text) {
+                    this.copies.forget(&leftover.id);
+                    return None;
+                }
+                let path = leftover.path.take();
+                let there = path
+                    .as_deref()
+                    .and_then(|path| this.find(path, cx).cloned());
+                // Two crashes can each leave a text for one file. The older one
+                // gets a tab without a name.
+                let taken = there
+                    .as_ref()
+                    .is_some_and(|document| document.read(cx).has_changes());
+                let (path, file) = if taken { (None, None) } else { (path, file) };
+                leftover.disk_changed &= !taken;
+                let document = there.filter(|_| !taken).unwrap_or_else(|| {
+                    let document = cx.new(|cx| match (path, file.clone()) {
+                        (Some(path), Some(file)) => Document::open(path, file, window, cx),
+                        (path, _) => Document::new_file(path, window, cx),
+                    });
+                    this.add(document.clone(), window, cx);
+                    document
+                });
+                document.update(cx, |document, cx| {
+                    document.recover(leftover, file, window, cx);
+                    Some(document.name())
+                })
+            })
+            .ok()
+            .flatten()
+        })
+    }
+
     pub fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let document = cx.new(|cx| Document::new_file(None, window, cx));
         self.add(document, window, cx);
@@ -335,7 +396,8 @@ impl CodePane {
         let index = match self.open.len() {
             0 => 0,
             _ if spare => {
-                self.open.remove(self.active);
+                let before = self.open.remove(self.active);
+                before.document.update(cx, Document::close);
                 self.active
             }
             _ => self.active + 1,
@@ -354,8 +416,11 @@ impl CodePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let servers = self.servers.clone();
-        document.update(cx, |document, cx| document.connect(servers, window, cx));
+        let (servers, copies) = (self.servers.clone(), self.copies.clone());
+        document.update(cx, |document, cx| {
+            document.connect(servers, window, cx);
+            document.keep_copies(copies, cx);
+        });
         let events = cx.subscribe_in(&document, window, |this, document, event, window, cx| {
             match event {
                 DocumentEvent::Changed => {}
@@ -538,14 +603,18 @@ impl CodePane {
                     h_flex()
                         .w_full()
                         .gap_2()
-                        .child(Button::new("drop").ghost().label("Don't save").on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                                _ = pane.update(cx, |pane, cx| {
-                                    pane.remove(&document, window, cx);
-                                });
-                            },
-                        ))
+                        .child(
+                            Button::new("drop")
+                                .ghost()
+                                .label("Don't save")
+                                .debug_selector(|| "dont-save".into())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    _ = pane.update(cx, |pane, cx| {
+                                        pane.remove(&document, window, cx);
+                                    });
+                                }),
+                        )
                         .child(div().flex_1())
                         .child(
                             Button::new("cancel")
@@ -582,7 +651,7 @@ impl CodePane {
         let found = self.documents().position(|open| open == document);
         let Some(index) = found else { return };
         self.open.remove(index);
-        document.update(cx, Document::disconnect);
+        document.update(cx, Document::close);
         if let Some(path) = document.read(cx).path() {
             cx.emit(CodeEvent::Closed(path.to_owned()));
         }
@@ -599,7 +668,7 @@ impl CodePane {
         self.open.retain(|open| {
             let stays = open.document == keep || open.document.read(cx).has_changes();
             if !stays {
-                open.document.update(cx, Document::disconnect);
+                open.document.update(cx, Document::close);
             }
             stays
         });

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,10 +13,12 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use likhai_files::Leftover;
 use likhai_files::save::{self, Format, Loaded, SaveError, Stamp};
 
 use crate::command_line::{CommandLine, Run};
 use crate::completions::PAGE;
+use crate::copies::{Copies, Unsaved};
 use crate::helper::{Helper, HelperEvent, Target};
 use crate::servers::Servers;
 use crate::{code, keymap, languages, scope};
@@ -24,6 +26,9 @@ use crate::{code, keymap, languages, scope};
 /// How long finding the piece of code at the cursor may take. Longer than
 /// that, and it goes by the empty lines.
 const PATIENT: Duration = Duration::from_millis(100);
+/// How long after a change its copy is made. What's typed in the meantime is
+/// in it too.
+const COPY_AFTER: Duration = Duration::from_millis(500);
 
 pub enum DocumentEvent {
     /// Its name, or whether it has unsaved changes.
@@ -44,6 +49,20 @@ enum Disk {
     /// Something else wrote it while there were unsaved changes here.
     Changed(Box<Loaded>),
     Deleted,
+}
+
+/// The copy of a document's unsaved text, for after a crash.
+struct Copy {
+    copies: Copies,
+    id: String,
+    /// Something changed since the last one.
+    due: bool,
+    /// The next one is on its way.
+    coming: bool,
+    /// There may be one on disk.
+    made: bool,
+    /// The one a crash left behind, until there's a new one.
+    left: Option<String>,
 }
 
 pub struct Document {
@@ -70,6 +89,7 @@ pub struct Document {
     /// Knows the language. Nothing for a file without one.
     helper: Option<(Entity<Helper>, Subscription)>,
     command_line: Entity<CommandLine>,
+    copy: Option<Copy>,
     _changes: Subscription,
     _commands: Subscription,
 }
@@ -146,6 +166,7 @@ impl Document {
             servers: None,
             helper: None,
             command_line,
+            copy: None,
             _changes: changes,
             _commands: commands,
         }
@@ -163,7 +184,13 @@ impl Document {
     }
 
     /// The file is closed, whoever still looks at it.
-    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+        self.forget_copy();
+        self.copy = None;
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
         if let Some((helper, _)) = self.helper.take() {
             helper.update(cx, |helper, cx| helper.leave(cx));
         }
@@ -241,11 +268,132 @@ impl Document {
         let text = self.editor.read(cx).text();
         let new_file = self.stamp.is_none() && text.len() > 0;
         let changed = new_file || text.len() != self.saved.len() || *text != self.saved;
+        if changed {
+            self.copy_soon(cx);
+        } else {
+            self.forget_copy();
+        }
         if changed != self.changed {
             self.changed = changed;
             cx.emit(DocumentEvent::Changed);
             cx.notify();
         }
+    }
+
+    /// Has copies made of unsaved text from now on.
+    pub fn keep_copies(&mut self, copies: Copies, cx: &mut Context<Self>) {
+        self.copy = Some(Copy {
+            id: copies.next_id(),
+            copies,
+            due: false,
+            coming: false,
+            made: false,
+            left: None,
+        });
+        self.compare(cx);
+    }
+
+    fn copy_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(copy) = &mut self.copy else { return };
+        copy.due = true;
+        if std::mem::replace(&mut copy.coming, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut wait = COPY_AFTER;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(Some(copied)) = this.update(cx, |this, cx| {
+                    let copied = this.copy_now(cx);
+                    if let (None, Some(copy)) = (&copied, &mut this.copy) {
+                        copy.coming = false;
+                    }
+                    copied
+                }) else {
+                    return;
+                };
+                let started = Instant::now();
+                if let Ok(Err(error)) = copied.recv().await {
+                    this.update(cx, |this, cx| this.complain(&error, cx)).ok();
+                }
+                // A very large text shouldn't keep the disk busy all the time.
+                wait = COPY_AFTER.max(started.elapsed() * 10);
+            }
+        })
+        .detach();
+    }
+
+    /// Makes a copy if there's something new to keep. The answer comes when
+    /// it's on disk.
+    pub fn copy_now(&mut self, cx: &App) -> Option<async_channel::Receiver<Result<()>>> {
+        let copy = self.copy.as_mut()?;
+        if !std::mem::take(&mut copy.due) {
+            return None;
+        }
+        copy.made = true;
+        let editor = self.editor.read(cx);
+        let unsaved = Unsaved {
+            path: self.path.clone(),
+            base: self.stamp,
+            text: editor.text().clone(),
+            cursor: editor.cursor(),
+            instead_of: copy.left.take(),
+        };
+        Some(copy.copies.keep(&copy.id, unsaved))
+    }
+
+    fn forget_copy(&mut self) {
+        let Some(copy) = &mut self.copy else { return };
+        copy.due = false;
+        if std::mem::take(&mut copy.made) {
+            copy.copies.forget(&copy.id);
+        }
+        if let Some(left) = copy.left.take() {
+            copy.copies.forget(&left);
+        }
+    }
+
+    fn complain(&self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        let first = self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| copy.copies.may_complain());
+        if first {
+            let text = format!("A crash would lose unsaved text: {error:#}");
+            cx.emit(DocumentEvent::Say(text.into()));
+        }
+    }
+
+    /// Puts unsaved text back that a crash left behind, as one step to undo.
+    /// `file` is what's on disk now.
+    pub fn recover(
+        &mut self,
+        leftover: Leftover,
+        file: Option<Loaded>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if leftover.disk_changed {
+            // Saving it would undo what somebody else did, so it asks first.
+            self.stamp = leftover.base;
+            self.disk = match file {
+                Some(file) => Disk::Changed(file.into()),
+                // Not text any more. Saving will say so.
+                None if self.path.as_deref().is_some_and(Path::exists) => Disk::Same,
+                None => Disk::Deleted,
+            };
+        }
+        if let Some(copy) = &mut self.copy {
+            copy.left = Some(leftover.id);
+        }
+        self.put(&leftover.text, window, cx);
+        self.editor.update(cx, |editor, cx| {
+            let at = leftover.cursor.min(editor.text().len());
+            editor.set_selected_range(at..at, cx);
+        });
+        self.show_cursor = true;
+        self.compare(cx);
+        cx.notify();
     }
 
     /// Lines and columns count from 1, the way people and compilers do.
@@ -351,6 +499,8 @@ impl Document {
         }
         self.path = Some(path);
         self.find_helper(window, cx);
+        // Its copy has the old path.
+        self.compare(cx);
         cx.emit(DocumentEvent::Moved);
         cx.notify();
     }
@@ -651,8 +801,12 @@ fn name_of(path: Option<&Path>) -> SharedString {
 impl Render for Document {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.show_cursor) {
-            // A new editor has to be laid out before it knows its lines.
-            cx.on_next_frame(window, |this, _, cx| this.scroll_to_cursor(cx));
+            // A new editor has to be laid out before it knows its lines. The
+            // file may be closed by then.
+            let this = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                _ = this.update(cx, |this, cx| this.scroll_to_cursor(cx));
+            });
         }
         let editor = self.editor.clone();
         // One menu at the cursor is enough.

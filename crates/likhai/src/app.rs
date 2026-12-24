@@ -79,12 +79,20 @@ pub fn init(state: PathBuf, programs: Programs, cx: &mut App) {
     cx.on_action(|_: &OpenFolder, cx| ask_for_folder(cx));
     cx.on_action(|_: &CloseWindow, cx| close_front(cx));
     cx.on_app_quit(|cx| {
-        for open in cx.global::<Windows>().open.clone() {
-            _ = open
-                .workspace
-                .update(cx, |workspace, cx| workspace.let_go(cx));
+        let open = cx.global::<Windows>().open.clone();
+        let ending: Vec<_> = open
+            .iter()
+            .filter_map(|open| {
+                open.workspace
+                    .update(cx, |workspace, cx| workspace.let_go(cx))
+                    .ok()
+            })
+            .collect();
+        async move {
+            for ended in ending {
+                ended.await;
+            }
         }
-        async {}
     })
     .detach();
     cx.on_window_closed(|cx, closed| {

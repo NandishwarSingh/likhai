@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use likhai_cli::Waiting;
+use likhai_files::Recovery;
 use likhai_files::find::Index;
 use likhai_files::tree::Tree;
 use likhai_files::watch::{self, Watcher};
@@ -38,6 +39,7 @@ use crate::changes_view::{ChangesEvent, ChangesView};
 use crate::chat::{Chat, Setting};
 use crate::chats::{Chats, ChatsEvent, heading};
 use crate::code_pane::{CodeEvent, CodePane, Place};
+use crate::copies::Copies;
 use crate::files::{self, Files, FilesEvent};
 use crate::keymap::{
     self, Back, CloseTab, FindNext, FindPrevious, GoBack, GoToLine, Narrower, New, NextProblem,
@@ -232,7 +234,8 @@ impl Workspace {
         let (saved, active) = (&project.chats, project.active_chat);
         let chats = cx.new(|cx| Chats::new(setting, saved, active, window, cx));
         let files = cx.new(|cx| Files::new(tree, project.open_folders.clone(), cx));
-        let code = cx.new(|cx| CodePane::new(root.clone(), servers.clone(), cx));
+        let copies = Copies::new(Recovery::new(state, &root), cx);
+        let code = cx.new(|cx| CodePane::new(root.clone(), servers.clone(), copies, cx));
         let terminals = cx.new(|cx| Terminals::new(root.clone(), cx));
         let index = Arc::new(Mutex::new(index));
 
@@ -372,10 +375,23 @@ impl Workspace {
     }
 
     /// The terminals that wait for a file can go on, because the app ends.
-    pub fn let_go(&self, cx: &mut App) {
+    /// What isn't saved is kept for the next start, which the answer waits
+    /// for.
+    pub fn let_go(&self, cx: &mut App) -> impl Future<Output = ()> + use<> {
         let documents: Vec<_> = self.code.read(cx).documents().cloned().collect();
-        for document in documents {
-            document.update(cx, |document, _| document.let_go());
+        let copying: Vec<_> = documents
+            .into_iter()
+            .filter_map(|document| {
+                document.update(cx, |document, cx| {
+                    document.let_go();
+                    document.copy_now(cx)
+                })
+            })
+            .collect();
+        async move {
+            for copied in copying {
+                _ = copied.recv().await;
+            }
         }
     }
 
@@ -420,6 +436,7 @@ impl Workspace {
         let files = self.project.files.clone();
         let active = self.project.active;
         let code = self.code.clone();
+        let copies = code.read(cx).copies().clone();
         let (restoring, restored) = async_channel::bounded::<()>(1);
         self.restored = restored;
         window.focus(&self.focus, cx);
@@ -440,8 +457,27 @@ impl Workspace {
                     opening.await;
                 }
             }
+            code.update_in(cx, |code, window, cx| code.switch(active, window, cx))
+                .ok();
+            let left = cx
+                .background_executor()
+                .spawn(async move { copies.leftovers() });
+            let mut names = Vec::new();
+            for leftover in left.await {
+                let back =
+                    code.update_in(cx, |code, window, cx| code.recover(leftover, window, cx));
+                if let Ok(back) = back {
+                    names.extend(back.await);
+                }
+            }
             this.update_in(cx, |this, window, cx| {
-                code.update(cx, |code, cx| code.switch(active, window, cx));
+                if !names.is_empty() {
+                    let text = format!(
+                        "likhai ended before this was saved, so here it is again: {}.",
+                        names.join(", ")
+                    );
+                    window.push_notification(Notification::info(text).autohide(false), cx);
+                }
                 if this.project.layout.terminals_open {
                     this.terminals.update(cx, |terminals, cx| {
                         terminals.start(None, window, cx);
@@ -1351,6 +1387,11 @@ impl Workspace {
     }
 
     /// Shows something at the bottom for a few seconds.
+    /// What it says at the bottom at the moment.
+    pub fn note(&self) -> Option<&SharedString> {
+        self.note.as_ref()
+    }
+
     fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.note = Some(text.into());
         self.note_ends = Some(cx.spawn(async move |this, cx| {
@@ -1529,6 +1570,10 @@ impl Workspace {
             .collect();
         let running = self.terminals.read(cx).running(cx);
         let working = self.chats.read(cx).working(cx);
+        if unsaved.is_empty() {
+            // Before the app can end, or an old copy comes back later.
+            self.code.read(cx).copies().forget_all();
+        }
         if unsaved.is_empty() && running.is_empty() && working.is_empty() {
             return true;
         }
@@ -1544,8 +1589,10 @@ impl Workspace {
         }
         let can_save = !unsaved.is_empty();
         let this = cx.entity().downgrade();
+        let copies = self.code.read(cx).copies().clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let this = this.clone();
+            let copies = copies.clone();
             dialog
                 .title("Close the window?")
                 .w(px(440.))
@@ -1567,7 +1614,11 @@ impl Workspace {
                                 } else {
                                     "Close"
                                 })
-                                .on_click(|_, window, _| window.remove_window()),
+                                .debug_selector(|| "close-anyway".into())
+                                .on_click(move |_, window, _| {
+                                    copies.forget_all();
+                                    window.remove_window();
+                                }),
                         )
                         .child(div().flex_1())
                         .child(
@@ -1598,10 +1649,12 @@ impl Workspace {
 
     fn save_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saving = self.code.update(cx, |code, cx| code.save_all(window, cx));
+        let copies = self.code.read(cx).copies().clone();
         cx.spawn_in(window, async move |_, cx| {
             let saved = saving.await;
             cx.update(|window, cx| {
                 if saved {
+                    copies.forget_all();
                     window.remove_window();
                 } else {
                     app::stay(cx);

@@ -94,7 +94,7 @@ impl Stamp {
     }
 
     /// Reads in pieces, so it works for a file that has grown past `MAX_SIZE`.
-    fn of(path: &Path) -> io::Result<Stamp> {
+    pub(crate) fn of(path: &Path) -> io::Result<Stamp> {
         let mut file = File::open(path)?;
         let modified = file.metadata()?.modified().ok();
         let mut hasher = DefaultHasher::new();
@@ -119,7 +119,7 @@ impl Stamp {
     }
 }
 
-fn hash(bytes: &[u8]) -> u64 {
+pub(crate) fn hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
@@ -493,7 +493,7 @@ fn keep_metadata(file: &File, path: &Path, old: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn sync(file: &File) -> io::Result<()> {
+pub(crate) fn sync(file: &File) -> io::Result<()> {
     const ENOTTY: i32 = 25;
     match file.sync_all() {
         // Network disks may not know how to sync, and refusing to save there helps nobody.

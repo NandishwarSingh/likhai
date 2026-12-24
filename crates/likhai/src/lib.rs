@@ -18,6 +18,7 @@ pub mod command_line;
 pub mod completions;
 pub mod composer;
 pub mod confirm;
+pub mod copies;
 pub mod diff;
 pub mod document;
 mod emojis;

@@ -4237,6 +4237,9 @@ dependencies = [
  "notify 8.2.2",
  "nucleo-matcher",
  "regex",
+ "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "trash",
 ]

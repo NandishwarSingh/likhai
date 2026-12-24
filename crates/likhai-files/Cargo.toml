@@ -17,6 +17,9 @@ ignore.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
 trash.workspace = true
 
 [dev-dependencies]
