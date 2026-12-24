@@ -191,13 +191,34 @@ impl Agents {
         );
     }
 
-    fn menu(this: &Entity<Self>, worker: &str, menu: PopupMenu, window: &Window) -> PopupMenu {
+    fn menu(
+        this: &Entity<Self>,
+        worker: &str,
+        held: Option<bool>,
+        menu: PopupMenu,
+        window: &Window,
+    ) -> PopupMenu {
         let (one, two, three) = (worker.to_owned(), worker.to_owned(), worker.to_owned());
+        let four = worker.to_owned();
         menu.item(PopupMenuItem::new("Watch").on_click(
             window.listener_for(this, move |_, _, _, cx| {
                 cx.emit(AgentsEvent::Show(Shown::Agent(one.clone())))
             }),
         ))
+        .when_some(held, |menu, held| {
+            let name = if held { "Resume" } else { "Pause" };
+            menu.item(PopupMenuItem::new(name).on_click(window.listener_for(
+                this,
+                move |this, _, window, cx| {
+                    let worker = four.clone();
+                    this.run(
+                        move |commands| commands.hold_worker(&worker, !held),
+                        window,
+                        cx,
+                    );
+                },
+            )))
+        })
         .item(PopupMenuItem::new("Log in").on_click(
             window.listener_for(this, move |this, _, window, cx| {
                 this.login(&two, window, cx)
@@ -225,7 +246,7 @@ impl Agents {
         let color = match (&worker.state, waits, worker.current_task) {
             (WorkerState::NeedsLogin, ..) | (_, Some(_), _) => Some(theme.warning),
             (.., Some(_)) => Some(theme.link),
-            (WorkerState::Ready, ..) => Some(theme.success),
+            (WorkerState::Ready, ..) if worker.held != Some(true) => Some(theme.success),
             _ => None,
         };
         // What it works on says more than its model, which the view has too.
@@ -237,7 +258,7 @@ impl Agents {
             Some(task) => format!("task {} asks", task.id).into(),
             None => worker_state(worker),
         };
-        let this = cx.entity();
+        let (this, held) = (cx.entity(), worker.held);
         let shown = self.shown == Some(Shown::Agent(name.clone()));
         let (to_show, to_login) = (name.clone(), name.clone());
         v_flex()
@@ -278,7 +299,7 @@ impl Agents {
                     .truncate()
                     .child(below),
             )
-            .context_menu(move |menu, window, _| Self::menu(&this, &name, menu, window))
+            .context_menu(move |menu, window, _| Self::menu(&this, &name, held, menu, window))
             .into_any_element()
     }
 

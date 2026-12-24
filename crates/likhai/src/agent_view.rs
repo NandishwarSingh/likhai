@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
@@ -210,6 +211,13 @@ impl AgentView {
         .detach();
     }
 
+    fn hold(&self, hold: bool, window: &Window, cx: &mut Context<Self>) {
+        let worker = self.worker.clone();
+        let net = self.net.read(cx);
+        let running = net.run(move |commands| commands.hold_worker(&worker, hold), cx);
+        tell_failure(running, window, cx);
+    }
+
     /// What happens with a message sent now, when it isn't read right away.
     fn waits(&self, cx: &App) -> Option<String> {
         let net = self.net.read(cx);
@@ -217,6 +225,9 @@ impl AgentView {
         let task = net.task_of(worker);
         if task.is_some_and(|task| task.state == TaskState::NeedsInput) {
             return None;
+        }
+        if worker.held == Some(true) {
+            return Some("You paused it. A new task waits until you resume it.".into());
         }
         if let Some(task) = worker.current_task {
             return Some(format!(
@@ -291,7 +302,22 @@ impl AgentView {
                         ))
                     }))
                     .child(div().flex_1())
-                    .child(self.draw_limits(cx)),
+                    .child(self.draw_limits(cx))
+                    .children(worker.and_then(|worker| worker.held).map(|held| {
+                        let (icon, label) = if held {
+                            (Lucide::Play, "Resume")
+                        } else {
+                            (Lucide::Pause, "Pause")
+                        };
+                        Button::new("hold")
+                            .xsmall()
+                            .icon(icon)
+                            .label(label)
+                            .debug_selector(|| "hold".into())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.hold(!held, window, cx);
+                            }))
+                    })),
             )
             .children(job.map(|job| {
                 let id = job.id;

@@ -87,6 +87,13 @@ impl Commands {
         self.run(&["rm", name])
     }
 
+    /// Gives a worker no new tasks, or lets it go on. It finishes the one it
+    /// has. Blocks.
+    pub fn hold_worker(&self, name: &str, hold: bool) -> Result<String> {
+        check_name(name)?;
+        self.run(&[if hold { "pause" } else { "resume" }, name])
+    }
+
     /// Starts agentNet's service without its own boss. Blocks.
     pub fn start_service(&self) -> Result<String> {
         self.run(&["up", "--no-boss"])
@@ -281,6 +288,10 @@ mod tests {
         assert!(args().ends_with("[--worker][cc-b][--test][make test]"));
         commands.remove_worker("claude-2").unwrap();
         assert_eq!(args(), "[rm][claude-2]");
+        commands.hold_worker("claude-2", true).unwrap();
+        assert_eq!(args(), "[pause][claude-2]");
+        commands.hold_worker("claude-2", false).unwrap();
+        assert_eq!(args(), "[resume][claude-2]");
         commands.start_service().unwrap();
         assert_eq!(args(), "[up][--no-boss]");
     }
@@ -292,6 +303,7 @@ mod tests {
         for name in ["", "-rf", "a b", "a/b", "é", "a\n", long.as_str()] {
             assert!(commands.add_worker(name, WorkerKind::Claude).is_err());
             assert!(commands.remove_worker(name).is_err());
+            assert!(commands.hold_worker(name, true).is_err());
             assert!(commands.login_command(name).is_err());
         }
         assert!(commands.cancel_task(-1).is_err());

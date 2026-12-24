@@ -10,7 +10,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
-use likhai::agentnet::{AgentNet, Link};
+use likhai::agentnet::{AgentNet, Link, worker_state};
 use likhai::state::Project;
 use likhai::task_view::Fit;
 use likhai::workspace::Workspace;
@@ -358,4 +358,44 @@ fn what_a_task_changed_goes_in_the_project_and_out_again(cx: &mut TestAppContext
     cx.simulate_keystrokes("cmd-enter");
     cx.run_until_parked();
     assert_eq!(read("a.rs"), "one\nmine\nthree\n");
+}
+
+#[gpui_kit::test]
+fn an_agent_is_paused_and_goes_on(cx: &mut TestAppContext) {
+    let world = World::new();
+    let db = world.agentnet();
+    worker(&db, "ada", "ready");
+    start(cx);
+    let (workspace, cx) = world.window(cx);
+    wait_net(&workspace, "the worker", cx, |net| net.workers().len() == 1);
+    cx.simulate_keystrokes("cmd-alt-a ctrl-pagedown");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hold").is_none(),
+        "this agentNet can't do it yet"
+    );
+
+    db.execute_batch("ALTER TABLE workers ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
+        .unwrap();
+    let says = |state: &str, cx: &mut VisualTestContext| {
+        wait_net(&workspace, state, cx, |net| {
+            net.worker("ada").is_some_and(|w| worker_state(w) == state)
+        });
+        cx.run_until_parked();
+    };
+    wait_net(&workspace, "the new agentNet", cx, |net| {
+        net.worker("ada").is_some_and(|w| w.held.is_some())
+    });
+    says("free", cx);
+    for (held, state, command) in [(1, "paused by you", "pause ada"), (0, "free", "resume ada")] {
+        let button = cx.debug_bounds("hold").expect("there is a button");
+        cx.simulate_click(button.center(), Modifiers::default());
+        wait_asked(&world, command, cx);
+        db.execute("UPDATE workers SET held = ?1", [held]).unwrap();
+        says(state, cx);
+    }
+    // It finishes what it has.
+    task(&db, 7, "running", "ada");
+    db.execute("UPDATE workers SET held = 1", []).unwrap();
+    says("task 7, then paused", cx);
 }

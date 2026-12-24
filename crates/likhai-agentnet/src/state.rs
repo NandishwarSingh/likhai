@@ -47,6 +47,9 @@ pub struct Worker {
     pub effort: String,
     /// The task it is running now.
     pub current_task: Option<i64>,
+    /// The owner paused it, so it gets no new tasks. `None` when this agentNet
+    /// can't pause a worker yet.
+    pub held: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,9 +240,15 @@ impl Reader {
     }
 
     fn workers(&self) -> Result<Vec<Worker>> {
-        let mut query = self.db.prepare_cached(
-            "SELECT name, kind, state, paused_until, model, effort FROM workers ORDER BY name",
-        )?;
+        let can_hold = self
+            .db
+            .prepare_cached("SELECT 1 FROM pragma_table_info('workers') WHERE name = 'held'")?
+            .exists([])?;
+        let held = if can_hold { "held" } else { "NULL AS held" };
+        let mut query = self.db.prepare_cached(&format!(
+            "SELECT name, kind, state, paused_until, model, effort, {held}
+             FROM workers ORDER BY name"
+        ))?;
         let workers = query.query_map([], |row| {
             Ok(Worker {
                 name: text(row, "name")?,
@@ -259,6 +268,7 @@ impl Reader {
                 model: text(row, "model")?,
                 effort: text(row, "effort")?,
                 current_task: None,
+                held: row.get("held")?,
             })
         })?;
         Ok(workers.collect::<rusqlite::Result<_>>()?)
@@ -474,6 +484,28 @@ mod tests {
     fn the_reader_cannot_write() {
         let (_folder, _db, reader) = service();
         assert!(reader.db.execute("DELETE FROM tasks", []).is_err());
+    }
+
+    #[test]
+    fn a_pause_shows_once_agentnet_knows_of_pauses() {
+        let (_folder, db, reader) = service();
+        db.execute_batch(
+            "INSERT INTO workers(name, state, kind) VALUES
+                ('a', 'ready', 'claude'), ('b', 'ready', 'claude');",
+        )
+        .unwrap();
+        let held = || {
+            let workers = reader.snapshot().unwrap().workers;
+            workers.iter().map(|w| w.held).collect::<Vec<_>>()
+        };
+        assert_eq!(held(), [None, None]);
+        // agentNet was updated while this was open.
+        db.execute_batch(
+            "ALTER TABLE workers ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+             UPDATE workers SET held = 1 WHERE name = 'b';",
+        )
+        .unwrap();
+        assert_eq!(held(), [Some(false), Some(true)]);
     }
 
     #[test]

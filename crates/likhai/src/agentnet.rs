@@ -302,10 +302,13 @@ pub fn span(time: Duration) -> String {
 
 /// How a worker is, in a few words.
 pub fn worker_state(worker: &Worker) -> SharedString {
+    let held = worker.held == Some(true);
     if let Some(task) = worker.current_task {
-        return format!("task {task}").into();
+        let then = if held { ", then paused" } else { "" };
+        return format!("task {task}{then}").into();
     }
     match &worker.state {
+        WorkerState::Ready if held => "paused by you".into(),
         WorkerState::Ready => "free".into(),
         WorkerState::NeedsLogin => "logged out".into(),
         WorkerState::Paused { until: Some(time) } => format!("back in {}", until(*time)).into(),
